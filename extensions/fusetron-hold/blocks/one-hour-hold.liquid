@@ -1,0 +1,23 @@
+<div class="fusetron-hold" data-variant-id="gid://shopify/ProductVariant/{{ product.selected_or_first_available_variant.id }}">
+  <p class="fusetron-hold__eyebrow">Fusetron hold service</p>
+  <h3 class="fusetron-hold__title">Need a little time?</h3>
+  <p class="fusetron-hold__copy">Reserve this item for one hour while you decide.</p>
+  <button class="fusetron-hold__button" type="button">Hold for 60 minutes</button>
+  <p class="fusetron-hold__message" role="status"></p>
+  <div class="fusetron-hold__active" hidden>
+    <p>Reserved for you</p>
+    <strong class="fusetron-hold__timer">60:00</strong>
+    <a class="fusetron-hold__checkout" target="_blank" rel="noreferrer">Continue to Shopify checkout</a>
+    <button class="fusetron-hold__release" type="button">Release hold</button>
+  </div>
+</div>
+
+{% schema %}
+{
+  "name": "Fusetron one-hour hold",
+  "target": "section",
+  "stylesheet": "one-hour-hold.css",
+  "javascript": "one-hour-hold.js",
+  "settings": []
+}
+{% endschema %}

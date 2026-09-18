@@ -1,0 +1,26 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "fusetron-hold-test",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-17",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "vars": {
+    "SHOPIFY_API_VERSION": "2026-07",
+    "ALLOWED_ORIGIN": "http://localhost:8787,https://onholdtest.myshopify.com"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "fusetron-hold-test",
+      "database_id": "ae0ba3f9-7719-46f3-96a1-0f5614078f25",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  }
+}
