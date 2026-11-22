@@ -1,0 +1,26 @@
+{{ 'cart-hold.css' | asset_url | stylesheet_tag }}
+<script src="{{ 'cart-hold-core.js' | asset_url }}" defer="defer"></script>
+<script src="{{ 'cart-hold.js' | asset_url }}" defer="defer"></script>
+
+<div
+  id="on-hold-storefront"
+  data-proxy-path="{{ routes.root_url }}apps/hold-reservation"
+  data-eligible-tag="{{ block.settings.eligible_tag | default: 'on-hold' | escape }}"
+  data-product-tags="{{ product.tags | join: ',' | escape }}"
+  hidden
+></div>
+
+{% schema %}
+{
+  "name": "Cart hold service",
+  "target": "body",
+  "settings": [
+    {
+      "type": "text",
+      "id": "eligible_tag",
+      "label": "Reservation product tag",
+      "default": "on-hold"
+    }
+  ]
+}
+{% endschema %}

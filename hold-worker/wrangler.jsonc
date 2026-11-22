@@ -1,6 +1,7 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "fusetron-hold-test",
+  "account_id": "84eda9ec020957d94af2327d790aa8dc",
   "main": "src/index.ts",
   "compatibility_date": "2026-09-17",
   "workers_dev": true,
@@ -10,13 +11,16 @@
   },
   "vars": {
     "SHOPIFY_API_VERSION": "2026-07",
-    "ALLOWED_ORIGIN": "http://localhost:8787,https://onholdtest.myshopify.com"
+    "ALLOWED_ORIGIN": "https://www.fusetronsound.com,https://fusetronsound.com,https://fusetron-development.myshopify.com",
+    "ELIGIBLE_PRODUCT_TAG": "on-hold",
+    "SHOPIFY_CLIENT_ID": "4cf9b00c5705cd393eeca61cc25f7502",
+    "SHOPIFY_STORE_DOMAIN": "fusetron-development.myshopify.com"
   },
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "fusetron-hold-test",
-      "database_id": "ae0ba3f9-7719-46f3-96a1-0f5614078f25",
+      "database_name": "fusetronsound",
+      "database_id": "d1c47a63-e38d-41f2-97ae-0ca02c874fcb",
       "migrations_dir": "migrations"
     }
   ],

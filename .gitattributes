@@ -1,0 +1,3 @@
+# Keep LF in the working tree on every machine. The Worker and theme assets are
+# byte-compared with what is deployed, and core.autocrlf=true would rewrite them.
+* text=auto eol=lf

@@ -6,8 +6,8 @@ application_url = "https://fusetron-hold-test.alexchg0106.workers.dev"
 embedded = true
 
 [access_scopes]
-# Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
-scopes = "read_inventory,read_products,write_app_proxy,write_draft_orders"
+# Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
+scopes = "read_draft_orders,read_inventory,read_products,write_app_proxy,write_draft_orders"
 
 [app_proxy]
 url = "https://fusetron-hold-test.alexchg0106.workers.dev/apps/hold-reservation"
@@ -20,6 +20,14 @@ api_version = "2026-07"
   [[webhooks.subscriptions]]
   uri = "https://fusetron-hold-test.alexchg0106.workers.dev/webhooks/app/uninstalled"
   topics = [ "app/uninstalled" ]
+
+  [[webhooks.subscriptions]]
+  uri = "https://fusetron-hold-test.alexchg0106.workers.dev/webhooks/draft-orders/update"
+  topics = [ "draft_orders/update" ]
+
+  [[webhooks.subscriptions]]
+  uri = "https://fusetron-hold-test.alexchg0106.workers.dev/webhooks/draft-orders/delete"
+  topics = [ "draft_orders/delete" ]
 
 [auth]
 redirect_urls = [ "https://fusetron-hold-test.alexchg0106.workers.dev/api/auth" ]

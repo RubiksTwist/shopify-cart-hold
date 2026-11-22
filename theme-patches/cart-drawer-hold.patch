@@ -1,0 +1,37 @@
+--- snippets/cart-drawer.liquid
++++ snippets/cart-drawer.liquid
+@@
+-                      <tr id="CartDrawer-Item-{{ item.index | plus: 1 }}" class="cart-item" role="row">
++                      <tr
++                        id="CartDrawer-Item-{{ item.index | plus: 1 }}"
++                        class="cart-item"
++                        data-cart-line-key="{{ item.key }}"
++                        data-variant-id="{{ item.variant.id }}"
++                        role="row"
++                      >
+@@
+                           <ul
+                             class="discounts list-unstyled"
+@@
+                           </ul>
++
++                          <div
++                            class="on-hold-panel-host"
++                            data-cart-line-key="{{ item.key }}"
++                            data-variant-id="{{ item.variant.id }}"
++                          ></div>
+                         </td>
+--- assets/cart-drawer.js
++++ assets/cart-drawer.js
+@@
+     this.getSectionsToRender().forEach((section => {
+       const sectionElement = section.selector ? document.querySelector(section.selector) : document.getElementById(section.id);
+       sectionElement.innerHTML =
+           this.getSectionInnerHTML(parsedState.sections[section.id], section.selector);
+     }));
++
++    document.dispatchEvent(new CustomEvent('on-hold:cart-drawer-rendered', {
++      detail: { productId: parsedState.id }
++    }));
+ 
+     setTimeout(() => {

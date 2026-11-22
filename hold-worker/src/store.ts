@@ -1,0 +1,199 @@
+﻿import { ARCHIVE_AFTER_DAYS, now } from "./domain.ts";
+import { sha256 } from "./http.ts";
+import type { Hold, ResolvableHoldStatus, WorkerEnv } from "./types.ts";
+
+const HOLD_COLUMNS =
+  "id, variant_id, draft_order_id, draft_order_name, invoice_url, status, created_at, expires_at, released_at, last_error";
+
+export async function recordEvent(env: WorkerEnv, holdId: string, eventType: string, details?: string): Promise<void> {
+  await env.DB.prepare(
+    "INSERT INTO hold_events (hold_id, event_type, details, created_at) VALUES (?, ?, ?, ?)",
+  )
+    .bind(holdId, eventType, details ?? null, now())
+    .run();
+}
+
+export async function findHoldById(env: WorkerEnv, holdId: string): Promise<Hold | null> {
+  return env.DB.prepare(`SELECT ${HOLD_COLUMNS} FROM holds WHERE id = ?`).bind(holdId).first<Hold>();
+}
+
+export async function findHoldByDraftOrderId(env: WorkerEnv, draftOrderId: string): Promise<Hold | null> {
+  return env.DB.prepare(`SELECT ${HOLD_COLUMNS} FROM holds WHERE draft_order_id = ? LIMIT 1`)
+    .bind(draftOrderId)
+    .first<Hold>();
+}
+
+export async function findHoldsByDraftOrderId(env: WorkerEnv, draftOrderId: string): Promise<Hold[]> {
+  const rows = await env.DB.prepare(`SELECT ${HOLD_COLUMNS} FROM holds WHERE draft_order_id = ? ORDER BY created_at ASC`)
+    .bind(draftOrderId)
+    .all<Hold>();
+  return rows.results;
+}
+
+export async function findActiveHoldsByDraftOrderId(env: WorkerEnv, draftOrderId: string): Promise<Hold[]> {
+  const rows = await env.DB.prepare(
+    `SELECT ${HOLD_COLUMNS} FROM holds WHERE draft_order_id = ? AND status = 'active' AND released_at IS NULL ORDER BY created_at ASC`,
+  )
+    .bind(draftOrderId)
+    .all<Hold>();
+  return rows.results;
+}
+
+export async function findActiveHoldsBySessionHash(env: WorkerEnv, sessionHash: string): Promise<Hold[]> {
+  const rows = await env.DB.prepare(
+    `SELECT ${HOLD_COLUMNS} FROM holds WHERE session_hash = ? AND status = 'active' AND released_at IS NULL AND draft_order_id IS NOT NULL ORDER BY created_at ASC`,
+  )
+    .bind(sessionHash)
+    .all<Hold>();
+  return rows.results;
+}
+
+export async function findOwnedHold(env: WorkerEnv, holdId: string, sessionToken: string): Promise<Hold | null> {
+  const sessionHash = await sha256(sessionToken);
+  return env.DB.prepare(`SELECT ${HOLD_COLUMNS} FROM holds WHERE id = ? AND session_hash = ?`)
+    .bind(holdId, sessionHash)
+    .first<Hold>();
+}
+
+export async function findHoldByIdempotencyKey(env: WorkerEnv, idempotencyKey: string): Promise<Hold | null> {
+  return env.DB.prepare(`SELECT ${HOLD_COLUMNS} FROM holds WHERE idempotency_key = ? LIMIT 1`)
+    .bind(idempotencyKey)
+    .first<Hold>();
+}
+
+export async function findLiveHoldBySessionVariant(
+  env: WorkerEnv,
+  sessionHash: string,
+  variantId: string,
+): Promise<Hold | null> {
+  return env.DB.prepare(
+    `SELECT ${HOLD_COLUMNS} FROM holds WHERE session_hash = ? AND variant_id = ? AND status IN ('creating', 'active', 'release_requested') LIMIT 1`,
+  )
+    .bind(sessionHash, variantId)
+    .first<Hold>();
+}
+
+export async function findActiveHoldsBySession(env: WorkerEnv, sessionToken: string): Promise<Hold[]> {
+  const sessionHash = await sha256(sessionToken);
+  const holds = await env.DB.prepare(
+    `SELECT ${HOLD_COLUMNS} FROM holds WHERE session_hash = ? AND status IN ('creating', 'active', 'release_requested') ORDER BY created_at DESC`,
+  )
+    .bind(sessionHash)
+    .all<Hold>();
+  return holds.results;
+}
+
+export async function findActiveHoldsForSessionReset(env: WorkerEnv, sessionToken: string): Promise<Hold[]> {
+  const sessionHash = await sha256(sessionToken);
+  const holds = await env.DB.prepare(
+    `SELECT ${HOLD_COLUMNS} FROM holds WHERE session_hash = ? AND status = 'active'`,
+  )
+    .bind(sessionHash)
+    .all<Hold>();
+  return holds.results;
+}
+
+export async function findExpiredHolds(env: WorkerEnv, timestamp: string): Promise<Hold[]> {
+  const expired = await env.DB.prepare(
+    `SELECT ${HOLD_COLUMNS} FROM holds WHERE status IN ('active', 'expired') AND released_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`,
+  )
+    .bind(timestamp)
+    .all<Hold>();
+  return expired.results;
+}
+
+export async function countActiveHoldsByVariant(env: WorkerEnv): Promise<Map<string, number>> {
+  const rows = await env.DB.prepare(
+    "SELECT variant_id, COUNT(*) AS quantity FROM holds WHERE status = 'active' AND released_at IS NULL AND expires_at > ? GROUP BY variant_id",
+  )
+    .bind(now())
+    .all<{ variant_id: string; quantity: number }>();
+  return new Map(rows.results.map((row) => [row.variant_id, Number(row.quantity)]));
+}
+
+export async function insertCreatingHold(
+  env: WorkerEnv,
+  params: { holdId: string; variantId: string; sessionHash: string; idempotencyKey: string; createdAt: string },
+): Promise<void> {
+  await env.DB.prepare(
+    "INSERT INTO holds (id, shop_domain, variant_id, session_hash, idempotency_key, status, created_at) VALUES (?, ?, ?, ?, ?, 'creating', ?)",
+  )
+    .bind(
+      params.holdId,
+      env.SHOPIFY_STORE_DOMAIN,
+      params.variantId,
+      params.sessionHash,
+      params.idempotencyKey,
+      params.createdAt,
+    )
+    .run();
+}
+
+export async function activateHold(
+  env: WorkerEnv,
+  params: { holdId: string; draftOrderId: string; draftOrderName: string; invoiceUrl: string; expiresAt: string },
+): Promise<Hold | null> {
+  await env.DB.prepare(
+    "UPDATE holds SET draft_order_id = ?, draft_order_name = ?, invoice_url = ?, status = 'active', expires_at = ?, last_error = NULL WHERE id = ?",
+  )
+    .bind(params.draftOrderId, params.draftOrderName, params.invoiceUrl, params.expiresAt, params.holdId)
+    .run();
+  return findHoldById(env, params.holdId);
+}
+
+export async function markHoldFailed(env: WorkerEnv, holdId: string, errorMessage: string): Promise<void> {
+  await env.DB.prepare("UPDATE holds SET status = 'failed', last_error = ? WHERE id = ?")
+    .bind(errorMessage, holdId)
+    .run();
+}
+
+export async function markHoldResolved(
+  env: WorkerEnv,
+  holdId: string,
+  status: ResolvableHoldStatus,
+  resolvedAt: string,
+): Promise<Hold | null> {
+  await env.DB.prepare(
+    "UPDATE holds SET status = ?, expires_at = ?, released_at = ?, completed_at = CASE WHEN ? = 'completed' THEN ? ELSE completed_at END WHERE id = ?",
+  )
+    .bind(status, resolvedAt, resolvedAt, status, resolvedAt, holdId)
+    .run();
+  return findHoldById(env, holdId);
+}
+
+export async function markHoldCompleted(env: WorkerEnv, holdId: string, completedAt: string): Promise<Hold | null> {
+  await env.DB.prepare(
+    "UPDATE holds SET status = 'completed', expires_at = ?, completed_at = ?, last_error = NULL WHERE id = ?",
+  )
+    .bind(completedAt, completedAt, holdId)
+    .run();
+  return findHoldById(env, holdId);
+}
+
+export async function markHoldCheckoutStarted(env: WorkerEnv, holdId: string): Promise<void> {
+  await env.DB.prepare("UPDATE holds SET checkout_started_at = ?, last_error = NULL WHERE id = ?")
+    .bind(now(), holdId)
+    .run();
+}
+
+export async function recordHoldError(env: WorkerEnv, holdId: string, message: string): Promise<void> {
+  await env.DB.prepare("UPDATE holds SET last_error = ? WHERE id = ?").bind(message, holdId).run();
+}
+
+export async function archiveTerminalHolds(env: WorkerEnv): Promise<number> {
+  const cutoff = new Date(Date.now() - ARCHIVE_AFTER_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const archivedAt = now();
+  const result = await env.DB.prepare(`
+    UPDATE holds
+    SET archived_at = ?
+    WHERE archived_at IS NULL
+      AND (
+        (status IN ('released', 'expired') AND released_at IS NOT NULL AND released_at <= ?)
+        OR (status = 'completed' AND completed_at IS NOT NULL AND completed_at <= ?)
+        OR (status = 'failed' AND created_at <= ?)
+      )
+  `)
+    .bind(archivedAt, cutoff, cutoff, cutoff)
+    .run();
+  return result.meta.changes ?? 0;
+}

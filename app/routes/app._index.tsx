@@ -147,10 +147,10 @@ export default function Index() {
   const remainingTime = hold?.reserveInventoryUntil ? formatRemainingTime(hold.reserveInventoryUntil, currentTime) : null;
 
   return (
-    <s-page heading="One-hour record hold">
+    <s-page heading="10-minute record hold">
       <s-section heading="Native Shopify draft-order reservation">
         <s-paragraph>
-          This test creates a Shopify Draft Order that reserves one record for one hour, then provides the buyer&apos;s secure invoice checkout link.
+          This test creates a Shopify Draft Order that reserves one record for 10 minutes, then provides the buyer&apos;s secure invoice checkout link.
         </s-paragraph>
         <fetcher.Form method="post">
           <s-stack direction="block" gap="base">
@@ -166,7 +166,7 @@ export default function Index() {
             <s-stack direction="inline" gap="base">
               <button type="submit" name="intent" value="inspect">Check Shopify inventory</button>
               <s-button type="submit" name="intent" value="hold" {...(fetcher.state !== "idle" ? { loading: true } : {})}>
-                Reserve for 1 hour
+                Reserve for 10 minutes
               </s-button>
             </s-stack>
           </s-stack>
