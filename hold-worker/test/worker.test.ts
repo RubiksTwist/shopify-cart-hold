@@ -4,6 +4,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import worker from "../src/index.ts";
+import { createHold } from "../src/holds.ts";
+import { activateHold } from "../src/store.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dirname, "../migrations");
 
@@ -1198,6 +1200,454 @@ describe("hold-worker behavior contract", () => {
     assert.equal(deleteCount, 1);
 
     await flush();
+    sqlite.close();
+  });
+});
+
+describe("hold lifecycle races", () => {
+  const eligibleVariant = (id: unknown) => ({
+    data: {
+      productVariant: {
+        id: String(id),
+        availableForSale: true,
+        product: { tags: ["on-hold"], status: "ACTIVE", tracksInventory: true },
+        inventoryItem: { inventoryLevels: { nodes: [{ quantities: [{ name: "available", quantity: 1 }] }] } },
+      },
+    },
+  });
+  const createdDraft = (reserveInventoryUntil: unknown) => ({
+    data: {
+      draftOrderCreate: {
+        draftOrder: {
+          id: "gid://shopify/DraftOrder/7001",
+          name: "#D7001",
+          invoiceUrl: "https://fusetronsound-test.myshopify.com/invoices/7001",
+          reserveInventoryUntil,
+          status: "OPEN",
+        },
+        userErrors: [],
+      },
+    },
+  });
+  const addToCart = (key: string) =>
+    new Request("https://worker.example/holds", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": key },
+      body: JSON.stringify({ variantId: "111", quantity: 1, sessionToken: "shopper" }),
+    });
+  const insertCreating = async (sqlite: DatabaseSync, env: ReturnType<typeof makeEnv>, createdAt: string) => {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("shopper")));
+    const hash = [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+    sqlite.prepare("INSERT INTO holds (id, shop_domain, variant_id, session_hash, idempotency_key, status, created_at) VALUES (?, ?, ?, ?, ?, 'creating', ?)")
+      .run("00000000-0000-0000-0000-0000000000c1", env.SHOPIFY_STORE_DOMAIN, "gid://shopify/ProductVariant/111", hash, "cut-off", createdAt);
+  };
+
+  it("Shopify keeps the copy reserved 20 minutes past the shopper's 10-minute deadline", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const { ctx, flush } = makeCtx();
+    const calls = installShopifyFetchMock((query, variables) => {
+      if (query.includes("productVariant")) return eligibleVariant(variables.id);
+      if (query.includes("draftOrderCreate")) return createdDraft((variables.input as { reserveInventoryUntil: string }).reserveInventoryUntil);
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const response = await worker.fetch(addToCart("grace"), env as any, ctx);
+    assert.equal(response.status, 201);
+    const { hold } = await response.json();
+    const shopperDeadline = Date.parse(hold.expiresAt);
+    assert.ok(Math.abs(shopperDeadline - (Date.now() + 10 * 60_000)) < 5_000, "shopper sees a 10-minute hold");
+    const sent = calls.find((call) => call.query?.includes("draftOrderCreate"))!.variables!.input as { reserveInventoryUntil: string };
+    assert.equal(Date.parse(sent.reserveInventoryUntil) - shopperDeadline, 20 * 60_000);
+    assert.equal(sqlite.prepare("SELECT expires_at FROM holds").get()?.expires_at, hold.expiresAt);
+    await flush();
+    sqlite.close();
+  });
+
+  it("a hold still being created is never reported as an active reservation", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const { ctx, flush } = makeCtx();
+    await insertCreating(sqlite, env, new Date().toISOString());
+    installShopifyFetchMock((query, variables) => {
+      if (query.includes("productVariant")) return eligibleVariant(variables.id);
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const response = await worker.fetch(addToCart("again"), env as any, ctx);
+    const body = await response.json();
+    assert.equal(response.status, 423);
+    assert.equal(body.alreadyHeld, undefined);
+    assert.equal(body.hold, undefined);
+    await flush();
+    sqlite.close();
+  });
+
+  it("an Add cut off mid-request no longer blocks the shopper: its orphan draft is deleted and the next Add makes a fresh hold", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const { ctx, flush } = makeCtx();
+    await insertCreating(sqlite, env, new Date(Date.now() - 3 * 60_000).toISOString());
+    const orphanTag = "on-hold-00000000-0000-0000-0000-0000000000c1";
+    const order: string[] = [];
+    const calls = installShopifyFetchMock((query, variables) => {
+      if (query.includes("draftOrders(")) {
+        order.push("search");
+        return { data: { draftOrders: { nodes: [
+          { id: "gid://shopify/DraftOrder/6001", status: "OPEN", tags: ["on-hold-reservation", orphanTag] },
+          { id: "gid://shopify/DraftOrder/6002", status: "OPEN", tags: ["on-hold-reservation", `${orphanTag}-other`] },
+        ] } } };
+      }
+      if (query.includes("draftOrderDelete")) {
+        order.push(`delete ${(variables.input as { id: string }).id}`);
+        return { data: { draftOrderDelete: { deletedId: (variables.input as { id: string }).id, userErrors: [] } } };
+      }
+      if (query.includes("productVariant")) {
+        order.push("stock check");
+        return eligibleVariant(variables.id);
+      }
+      if (query.includes("draftOrderCreate")) return createdDraft((variables.input as { reserveInventoryUntil: string }).reserveInventoryUntil);
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const response = await worker.fetch(addToCart("after-cut-off"), env as any, ctx);
+    const body = await response.json();
+    assert.equal(response.status, 201);
+    assert.equal(body.hold.status, "active");
+    assert.equal(body.alreadyHeld, undefined);
+    assert.deepEqual(order.slice(0, 3), ["search", "delete gid://shopify/DraftOrder/6001", "stock check"], "the copy is freed before the stock check");
+    assert.equal(calls.find((c) => c.query?.includes("draftOrders("))?.variables?.query, `tag:"${orphanTag}"`);
+    const created = calls.find((c) => c.query?.includes("draftOrderCreate"))!.variables!.input as { tags: string[] };
+    assert.deepEqual(created.tags, ["on-hold-reservation", `on-hold-${body.hold.id}`]);
+    await flush();
+    assert.equal(sqlite.prepare("SELECT status FROM holds WHERE idempotency_key = 'cut-off'").get()?.status, "failed");
+    sqlite.close();
+  });
+
+  it("two shoppers adding the last copy at once: one reservation, the other is told to retry", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    let stock = 1;
+    let draftsCreated = 0;
+    // Shopify reserves on every Draft Order, even past zero; only the Worker can keep it to one.
+    installShopifyFetchMock((query, variables) => {
+      if (query.includes("productVariant")) {
+        const variant = eligibleVariant(variables.id);
+        variant.data.productVariant.inventoryItem.inventoryLevels.nodes[0].quantities[0].quantity = stock;
+        return variant;
+      }
+      if (query.includes("draftOrderCreate")) {
+        draftsCreated += 1;
+        stock -= 1;
+        return createdDraft((variables.input as { reserveInventoryUntil: string }).reserveInventoryUntil);
+      }
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    // Shopify answers in milliseconds, not instantly, so both Adds are in flight together.
+    const instantShopify = globalThis.fetch;
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return instantShopify(...args);
+    }) as typeof fetch;
+    const shopper = (session: string, key: string) =>
+      new Request("https://worker.example/holds", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify({ variantId: "111", quantity: 1, sessionToken: session }),
+      });
+    const a = makeCtx();
+    const b = makeCtx();
+    const [first, second] = await Promise.all([
+      worker.fetch(shopper("shopper-a", "race-a"), env as any, a.ctx),
+      worker.fetch(shopper("shopper-b", "race-b"), env as any, b.ctx),
+    ]);
+    await Promise.all([a.flush(), b.flush()]);
+    assert.deepEqual([first.status, second.status].sort(), [201, 423]);
+    assert.equal(draftsCreated, 1);
+    const loser = first.status === 423 ? first : second;
+    assert.match((await loser.json()).error, /Someone else is reserving this record/);
+
+    // The loser's retry sees the copy is gone instead of reserving it again.
+    const retry = await worker.fetch(shopper(first.status === 423 ? "shopper-a" : "shopper-b", "race-retry"), env as any, makeCtx().ctx);
+    assert.equal(retry.status, 409);
+    assert.equal(draftsCreated, 1);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM holds WHERE status = 'active'").get()?.n, 1);
+    sqlite.close();
+  });
+
+  it("the same shopper adding twice at once (two tabs) is told their own reservation is being set up", async () => {
+    const { db, sqlite } = createSqliteD1();
+    // Both tabs pass the same-session check before either inserts its row.
+    let arrived = 0;
+    let releaseBoth: () => void = () => {};
+    const bothChecked = new Promise<void>((resolve) => { releaseBoth = resolve; });
+    const barrierDb = {
+      prepare(sql: string) {
+        const stmt = (db as any).prepare(sql);
+        if (!sql.includes("session_hash = ? AND variant_id = ?")) return stmt;
+        return {
+          bind: (...params: unknown[]) => {
+            const bound = stmt.bind(...params);
+            return {
+              ...bound,
+              first: async () => {
+                const row = await bound.first();
+                if (arrived < 2) {
+                  arrived += 1;
+                  if (arrived === 2) releaseBoth();
+                  await bothChecked;
+                }
+                return row;
+              },
+            };
+          },
+        };
+      },
+    };
+    const env = makeEnv(barrierDb as any);
+    installShopifyFetchMock((query, variables) => {
+      if (query.includes("productVariant")) return eligibleVariant(variables.id);
+      if (query.includes("draftOrderCreate")) return createdDraft((variables.input as { reserveInventoryUntil: string }).reserveInventoryUntil);
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const instantShopify = globalThis.fetch;
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return instantShopify(...args);
+    }) as typeof fetch;
+    const [first, second] = await Promise.all([
+      worker.fetch(addToCart("tab-1"), env as any, makeCtx().ctx),
+      worker.fetch(addToCart("tab-2"), env as any, makeCtx().ctx),
+    ]);
+    assert.deepEqual([first.status, second.status].sort(), [201, 423]);
+    const loser = first.status === 423 ? first : second;
+    assert.match((await loser.json()).error, /Your reservation is still being set up/);
+    sqlite.close();
+  });
+
+  it("an Add that outlives the abandon cutoff does not revive its hold and deletes its own draft", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const deleted: string[] = [];
+    installShopifyFetchMock((query, variables) => {
+      if (query.includes("productVariant")) return eligibleVariant(variables.id);
+      if (query.includes("draftOrderCreate")) {
+        // While Shopify was slow, cleanup gave up on this Add.
+        sqlite.prepare("UPDATE holds SET status = 'failed', last_error = 'Hold creation did not finish.' WHERE status = 'creating'").run();
+        return createdDraft((variables.input as { reserveInventoryUntil: string }).reserveInventoryUntil);
+      }
+      if (query.includes("draftOrderDelete")) {
+        deleted.push((variables.input as { id: string }).id);
+        return { data: { draftOrderDelete: { deletedId: (variables.input as { id: string }).id, userErrors: [] } } };
+      }
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const response = await worker.fetch(addToCart("slow"), env as any, makeCtx().ctx);
+    const body = await response.json();
+    assert.equal(response.status, 423);
+    assert.match(body.error, /took too long/);
+    assert.equal(body.hold, undefined);
+    assert.deepEqual(deleted, ["gid://shopify/DraftOrder/7001"]);
+    assert.equal(sqlite.prepare("SELECT status FROM holds").get()?.status, "failed");
+    const events = (sqlite.prepare("SELECT event_type FROM hold_events").all() as Array<{ event_type: string }>).map((e) => e.event_type);
+    assert.equal(events.includes("created"), false);
+    sqlite.close();
+  });
+
+  it("a failure after Shopify returned the draft deletes it by id, without relying on search", async () => {
+    const { db, sqlite } = createSqliteD1();
+    // D1 fails the write that would record the new Draft Order.
+    const failingDb = {
+      prepare(sql: string) {
+        if (sql.includes("SET draft_order_id")) {
+          return { bind: () => ({ run: async () => { throw new Error("D1 write failed"); } }) };
+        }
+        return (db as any).prepare(sql);
+      },
+    };
+    const env = makeEnv(failingDb as any);
+    const deleted: string[] = [];
+    installShopifyFetchMock((query, variables) => {
+      if (query.includes("productVariant")) return eligibleVariant(variables.id);
+      if (query.includes("draftOrderCreate")) return createdDraft((variables.input as { reserveInventoryUntil: string }).reserveInventoryUntil);
+      if (query.includes("draftOrderDelete")) {
+        deleted.push((variables.input as { id: string }).id);
+        return { data: { draftOrderDelete: { deletedId: (variables.input as { id: string }).id, userErrors: [] } } };
+      }
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const response = await worker.fetch(addToCart("d1-fails"), env as any, makeCtx().ctx);
+    assert.equal(response.status, 502);
+    assert.equal(sqlite.prepare("SELECT status FROM holds").get()?.status, "failed");
+    assert.deepEqual(deleted, ["gid://shopify/DraftOrder/7001"]);
+    sqlite.close();
+  });
+
+  it("when Shopify's create call itself fails, the hold stays 'creating' for cleanup to search later", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const calls = installShopifyFetchMock((query, variables) => {
+      if (query.includes("productVariant")) return eligibleVariant(variables.id);
+      if (query.includes("draftOrderCreate")) return { errors: [{ message: "Internal error. Looks like something went wrong on our end." }] };
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const response = await worker.fetch(addToCart("create-fails"), env as any, makeCtx().ctx);
+    assert.equal(response.status, 502);
+    const row = sqlite.prepare("SELECT status, last_error FROM holds").get() as { status: string; last_error: string };
+    assert.equal(row.status, "creating");
+    assert.match(row.last_error, /Internal error/);
+    assert.equal(calls.some((c) => c.query?.includes("draftOrders(") || c.query?.includes("draftOrderDelete")), false);
+    sqlite.close();
+  });
+
+  it("a slow Add on a shared draft rolls back to the holds active now, not the ones it saw earlier", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("shopper")));
+    const hash = [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const later = new Date(Date.now() + 8 * 60_000).toISOString();
+    const sibling = sqlite.prepare("INSERT INTO holds (id, shop_domain, variant_id, draft_order_id, draft_order_name, invoice_url, session_hash, idempotency_key, status, created_at, expires_at) VALUES (?, ?, ?, 'gid://shopify/DraftOrder/5001', '#D5001', 'https://example/invoice', ?, ?, 'active', ?, ?)");
+    sibling.run("00000000-0000-0000-0000-0000000000a1", env.SHOPIFY_STORE_DOMAIN, "gid://shopify/ProductVariant/201", hash, "sib-1", new Date(Date.now() - 2000).toISOString(), later);
+    sibling.run("00000000-0000-0000-0000-0000000000a2", env.SHOPIFY_STORE_DOMAIN, "gid://shopify/ProductVariant/202", hash, "sib-2", new Date(Date.now() - 1000).toISOString(), later);
+    const updates: string[][] = [];
+    installShopifyFetchMock((query, variables) => {
+      if (query.includes("productVariant")) return eligibleVariant(variables.id);
+      if (query.includes("draftOrderUpdate")) {
+        const lines = (variables.input as { lineItems: Array<{ variantId: string }> }).lineItems.map((l) => l.variantId);
+        updates.push(lines);
+        if (updates.length === 1) {
+          // While Shopify was slow: the shopper released sibling 202 and cleanup gave up on this Add.
+          sqlite.prepare("UPDATE holds SET status = 'released', released_at = ? WHERE idempotency_key = 'sib-2'").run(new Date().toISOString());
+          sqlite.prepare("UPDATE holds SET status = 'failed' WHERE status = 'creating'").run();
+        }
+        return { data: { draftOrderUpdate: { draftOrder: { id: "gid://shopify/DraftOrder/5001", invoiceUrl: "https://example/invoice", reserveInventoryUntil: later, status: "OPEN" }, userErrors: [] } } };
+      }
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const response = await worker.fetch(addToCart("shared-slow"), env as any, makeCtx().ctx);
+    assert.equal(response.status, 423);
+    assert.deepEqual(updates[0], ["gid://shopify/ProductVariant/201", "gid://shopify/ProductVariant/202", "gid://shopify/ProductVariant/111"]);
+    assert.deepEqual(updates[1], ["gid://shopify/ProductVariant/201"]);
+    sqlite.close();
+  });
+
+  it("a new Add fails another shopper's stalled Add first, so its late activation cannot double-reserve", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    // Shopper A's Add has been stuck in Shopify for 70 s; its row is still 'creating'.
+    const stalled = "00000000-0000-0000-0000-0000000000b1";
+    sqlite.prepare("INSERT INTO holds (id, shop_domain, variant_id, session_hash, idempotency_key, status, created_at) VALUES (?, ?, ?, ?, ?, 'creating', ?)")
+      .run(stalled, env.SHOPIFY_STORE_DOMAIN, "gid://shopify/ProductVariant/111", "shopper-a-hash", "stalled", new Date(Date.now() - 70_000).toISOString());
+    installShopifyFetchMock((query, variables) => {
+      if (query.includes("draftOrders(")) return { data: { draftOrders: { nodes: [] } } };
+      if (query.includes("productVariant")) return eligibleVariant(variables.id);
+      if (query.includes("draftOrderCreate")) return createdDraft((variables.input as { reserveInventoryUntil: string }).reserveInventoryUntil);
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    // Call createHold directly: worker.fetch also starts reconcile in the background,
+    // which may or may not fail A's row first. B's Add must not depend on that.
+    const response = await createHold(addToCart("shopper-b"), env as any);
+    assert.equal(response.status, 201);
+    assert.equal(sqlite.prepare("SELECT status FROM holds WHERE id = ?").get(stalled)?.status, "failed");
+    // A's Shopify call finally returns: its activation is refused.
+    const late = await activateHold(env as any, { holdId: stalled, draftOrderId: "gid://shopify/DraftOrder/9999", draftOrderName: "#D9999", invoiceUrl: "https://example/i", expiresAt: new Date(Date.now() + 600_000).toISOString() });
+    assert.equal(late, null);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM holds WHERE status = 'active'").get()?.n, 1);
+    sqlite.close();
+  });
+
+  it("deleting a draft that cleanup already removed is not logged as a cleanup failure", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    installShopifyFetchMock((query, variables) => {
+      if (query.includes("productVariant")) return eligibleVariant(variables.id);
+      if (query.includes("draftOrderCreate")) {
+        sqlite.prepare("UPDATE holds SET status = 'failed' WHERE status = 'creating'").run();
+        return createdDraft((variables.input as { reserveInventoryUntil: string }).reserveInventoryUntil);
+      }
+      if (query.includes("draftOrderDelete")) {
+        return { data: { draftOrderDelete: { deletedId: null, userErrors: [{ field: ["id"], message: "Draft order not found" }] } } };
+      }
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const response = await worker.fetch(addToCart("already-gone"), env as any, makeCtx().ctx);
+    assert.equal(response.status, 423);
+    const events = (sqlite.prepare("SELECT event_type FROM hold_events").all() as Array<{ event_type: string }>).map((e) => e.event_type);
+    assert.deepEqual(events, []);
+    sqlite.close();
+  });
+
+  it("a cut-off Add stops blocking the record after one minute", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    await insertCreating(sqlite, env, new Date(Date.now() - 70_000).toISOString());
+    installShopifyFetchMock((query) => {
+      if (query.includes("draftOrders(")) return { data: { draftOrders: { nodes: [] } } };
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const { ctx, flush } = makeCtx();
+    await worker.scheduled({} as ScheduledController, env as any, ctx);
+    await flush();
+    assert.equal(sqlite.prepare("SELECT status FROM holds").get()?.status, "failed");
+    sqlite.close();
+  });
+
+  it("two cleanups racing on one abandoned hold fail it and delete its orphan once", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    await insertCreating(sqlite, env, new Date(Date.now() - 3 * 60_000).toISOString());
+    const orphanTag = "on-hold-00000000-0000-0000-0000-0000000000c1";
+    let deletes = 0;
+    installShopifyFetchMock((query) => {
+      if (query.includes("draftOrders(")) return { data: { draftOrders: { nodes: [{ id: "gid://shopify/DraftOrder/6001", status: "OPEN", tags: [orphanTag] }] } } };
+      if (query.includes("draftOrderDelete")) {
+        deletes += 1;
+        return { data: { draftOrderDelete: { deletedId: "gid://shopify/DraftOrder/6001", userErrors: [] } } };
+      }
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const a = makeCtx();
+    const b = makeCtx();
+    await Promise.all([worker.scheduled({} as ScheduledController, env as any, a.ctx), worker.scheduled({} as ScheduledController, env as any, b.ctx)]);
+    await Promise.all([a.flush(), b.flush()]);
+    const events = (sqlite.prepare("SELECT event_type FROM hold_events").all() as Array<{ event_type: string }>).map((e) => e.event_type);
+    assert.deepEqual(events, ["failed", "orphan_draft_deleted"]);
+    assert.equal(deletes, 1);
+    sqlite.close();
+  });
+
+  it("a failed orphan lookup still frees the shopper and is recorded", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    await insertCreating(sqlite, env, new Date(Date.now() - 3 * 60_000).toISOString());
+    installShopifyFetchMock((query) => {
+      if (query.includes("draftOrders(")) return { errors: [{ message: "Throttled" }] };
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const { ctx, flush } = makeCtx();
+    await worker.scheduled({} as ScheduledController, env as any, ctx);
+    await flush();
+    assert.equal(sqlite.prepare("SELECT status FROM holds").get()?.status, "failed");
+    const events = (sqlite.prepare("SELECT event_type, details FROM hold_events").all() as Array<{ event_type: string; details: string }>);
+    assert.deepEqual(events.map((e) => e.event_type), ["failed", "orphan_draft_cleanup_failed"]);
+    assert.equal(events[1].details, "Throttled");
+    sqlite.close();
+  });
+
+  it("the scheduled reconcile fails abandoned creating holds and leaves fresh ones alone", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    await insertCreating(sqlite, env, new Date(Date.now() - 3 * 60_000).toISOString());
+    sqlite.prepare("INSERT INTO holds (id, shop_domain, variant_id, session_hash, idempotency_key, status, created_at) VALUES (?, ?, ?, ?, ?, 'creating', ?)")
+      .run("00000000-0000-0000-0000-0000000000c2", env.SHOPIFY_STORE_DOMAIN, "gid://shopify/ProductVariant/222", "other", "in-flight", new Date().toISOString());
+    installShopifyFetchMock((query) => {
+      if (query.includes("draftOrders(")) return { data: { draftOrders: { nodes: [] } } };
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const { ctx, flush } = makeCtx();
+    await worker.scheduled({} as ScheduledController, env as any, ctx);
+    await flush();
+    const statuses = Object.fromEntries(
+      (sqlite.prepare("SELECT idempotency_key, status FROM holds").all() as Array<{ idempotency_key: string; status: string }>).map((r) => [r.idempotency_key, r.status]),
+    );
+    assert.deepEqual(statuses, { "cut-off": "failed", "in-flight": "creating" });
     sqlite.close();
   });
 });

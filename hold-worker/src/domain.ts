@@ -8,6 +8,20 @@
 } from "./types.ts";
 
 export const HOLD_DURATION_MS = 10 * 60 * 1000;
+// Shopify keeps reserving past the shopper's deadline so the Worker deletes the
+// Draft Order (15-minute cron, or sooner on any request) while the copy is still
+// reserved. If Shopify freed it first, another shopper could reserve the copy
+// while the expired invoice is still payable.
+export const SHOPIFY_RESERVE_GRACE_MS = 20 * 60 * 1000;
+// A 'creating' hold whose request never finished (the invocation was cut off) is
+// abandoned after this long. Every other Add of the record waits on it until
+// then, so keep it short; activateHold refuses a row cleanup already failed, so
+// a slower request cannot revive it.
+export const STALE_CREATING_MS = 60 * 1000;
+
+export function shopifyReserveUntil(expiresAt: string): string {
+  return new Date(Date.parse(expiresAt) + SHOPIFY_RESERVE_GRACE_MS).toISOString();
+}
 // Archiving marks terminal holds as historical after 30 days without deleting
 // or redacting records, keeping full reservation history for reporting.
 export const ARCHIVE_AFTER_DAYS = 30;

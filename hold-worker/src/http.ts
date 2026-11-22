@@ -2,6 +2,9 @@
 
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 
+// Storefront calls arrive through Shopify's App Proxy, which replaces any 5xx answer
+// with its own HTML error page, so the shopper sees only the storefront's generic
+// error. A message the shopper must read needs a 4xx status.
 export function jsonResponse(body: unknown, status = 200, origin?: string): Response {
   const headers = new Headers(JSON_HEADERS);
   if (origin) {

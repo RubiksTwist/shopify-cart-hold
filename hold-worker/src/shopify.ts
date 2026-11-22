@@ -8,6 +8,7 @@
   VariantEligibilityNode,
   WorkerEnv,
 } from "./types.ts";
+import { shopifyReserveUntil } from "./domain.ts";
 
 let cachedShopifyAccessToken: ShopifyAccessToken | undefined;
 let refreshingShopifyAccessToken: Promise<ShopifyAccessToken> | undefined;
@@ -113,7 +114,12 @@ export async function fetchVariantForEligibility(
   return result.data?.productVariant;
 }
 
-export async function createDraftOrder(env: WorkerEnv, variantId: string, expiresAt: string) {
+// Lets cleanup find a Draft Order whose id never reached D1 (the request was cut off).
+export function holdDraftTag(holdId: string): string {
+  return `on-hold-${holdId}`;
+}
+
+export async function createDraftOrder(env: WorkerEnv, variantId: string, expiresAt: string, holdId: string) {
   const result = await shopifyGraphql<DraftOrderResponse>(
     env,
     `#graphql
@@ -127,10 +133,10 @@ export async function createDraftOrder(env: WorkerEnv, variantId: string, expire
     {
       input: {
         lineItems: [{ variantId, quantity: 1 }],
-        reserveInventoryUntil: expiresAt,
+        reserveInventoryUntil: shopifyReserveUntil(expiresAt),
         acceptAutomaticDiscounts: true,
         allowDiscountCodesInCheckout: true,
-        tags: ["on-hold-reservation"],
+        tags: ["on-hold-reservation", holdDraftTag(holdId)],
       },
     },
   );
@@ -151,7 +157,7 @@ export async function updateDraftOrder(
 ) {
   const input: Record<string, unknown> = {
     lineItems,
-    reserveInventoryUntil: expiresAt,
+    reserveInventoryUntil: shopifyReserveUntil(expiresAt),
     acceptAutomaticDiscounts: true,
     allowDiscountCodesInCheckout: true,
   };
@@ -212,6 +218,26 @@ export async function deleteDraftOrder(env: WorkerEnv, draftOrderId: string): Pr
   );
   const errors = result.data?.draftOrderDelete?.userErrors ?? [];
   if (errors.length) throw new Error(errors.map((error) => error.message).join("; "));
+}
+
+export async function findOpenDraftOrderIdsByTag(env: WorkerEnv, tag: string): Promise<string[]> {
+  const result = await shopifyGraphql<{
+    data?: { draftOrders?: { nodes?: Array<{ id: string; status: string; tags: string[] }> } };
+    errors?: Array<{ message: string }>;
+  }>(
+    env,
+    `#graphql
+      query DraftOrdersByHoldTag($query: String!) {
+        draftOrders(first: 5, query: $query) { nodes { id status tags } }
+      }
+    `,
+    { query: `tag:"${tag}"` },
+  );
+  if (result.errors?.length) throw new Error(result.errors.map((error) => error.message).join("; "));
+  // Search is fuzzy; only an exact tag match on an open draft is ours to delete.
+  return (result.data?.draftOrders?.nodes ?? [])
+    .filter((node) => node.status === "OPEN" && node.tags.includes(tag))
+    .map((node) => node.id);
 }
 
 export async function completeDraftOrder(env: WorkerEnv, draftOrderId: string): Promise<void> {

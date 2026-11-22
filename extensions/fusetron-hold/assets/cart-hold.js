@@ -106,15 +106,17 @@
     submitter.disabled = true;
     submitter.setAttribute('aria-disabled', 'true');
     submitter.removeAttribute('aria-busy');
-    submitter.textContent = 'Sold out';
+    submitter.textContent = window.variantStrings?.soldOut || 'Sold out';
   }
 
   function restoreAvailableAction(form, submitter) {
-    if (submitter.dataset.onHoldUnavailable !== 'true') return;
+    // The theme's own "Sold out" is stale once the hold service reports a free copy.
+    const staleThemeSoldOut = submitter.disabled && cartContract.showsSoldOut(submitter.textContent.trim(), window.variantStrings);
+    if (submitter.dataset.onHoldUnavailable !== 'true' && !staleThemeSoldOut) return;
     submitter.disabled = false;
     submitter.removeAttribute('aria-disabled');
     submitter.removeAttribute('aria-busy');
-    submitter.textContent = submitter.dataset.onHoldOriginalLabel || 'Add to cart';
+    submitter.textContent = cartContract.availableActionLabel(submitter.dataset.onHoldOriginalLabel, window.variantStrings);
     delete submitter.dataset.onHoldUnavailable;
     delete submitter.dataset.onHoldOriginalLabel;
     form.querySelector('.on-hold-message')?.remove();
@@ -489,6 +491,8 @@
       }
 
       const availability = await request(`/availability?variantId=${encodeURIComponent(variantId)}`);
+      // The shopper may have picked another variant while this answer was in flight.
+      if (form.querySelector('[name="id"]')?.value !== variantId) return;
       if (availability.available) {
         restoreAvailableAction(form, submitter);
         return;

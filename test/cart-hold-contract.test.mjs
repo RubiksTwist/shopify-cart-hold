@@ -76,3 +76,14 @@ test('does not refetch the cart for its own virtual-line DOM mutations', () => {
   assert.equal(globalThis.FusetronCartHold.shouldRefreshAfterMutations([totalMutation]), false);
   assert.equal(globalThis.FusetronCartHold.shouldRefreshAfterMutations([themeMutation]), true);
 });
+
+test('restores the add label, not the theme\'s own "Sold out", when a held copy frees up', () => {
+  const strings = { addToCart: 'Add to cart', soldOut: 'Sold out' };
+  const { availableActionLabel, showsSoldOut } = globalThis.FusetronCartHold;
+  assert.equal(availableActionLabel('Sold out', strings), 'Add to cart');
+  assert.equal(availableActionLabel(undefined, strings), 'Add to cart');
+  assert.equal(availableActionLabel('Pre-order', strings), 'Pre-order');
+  assert.equal(availableActionLabel('Sold out', undefined), 'Add to cart');
+  assert.equal(showsSoldOut('Sold out', strings), true);
+  assert.equal(showsSoldOut('Add to cart', strings), false);
+});

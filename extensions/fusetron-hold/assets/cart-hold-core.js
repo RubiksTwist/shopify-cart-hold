@@ -28,5 +28,22 @@
     };
   }
 
-  window.FusetronCartHold = { activeHoldsFromResponse, missingHolds, secureCheckoutSummary, shouldRefreshAfterMutations };
+  // The theme renders its own "Sold out" when the page loads while another shopper
+  // holds the copy, so that text is never the label to restore.
+  function showsSoldOut(label, strings) {
+    return label === (strings?.soldOut || 'Sold out');
+  }
+
+  function availableActionLabel(originalLabel, strings) {
+    return originalLabel && !showsSoldOut(originalLabel, strings) ? originalLabel : strings?.addToCart || 'Add to cart';
+  }
+
+  window.FusetronCartHold = {
+    activeHoldsFromResponse,
+    availableActionLabel,
+    missingHolds,
+    secureCheckoutSummary,
+    shouldRefreshAfterMutations,
+    showsSoldOut,
+  };
 })();

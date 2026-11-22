@@ -1,5 +1,6 @@
 ﻿import {
   HOLD_DURATION_MS,
+  STALE_CREATING_MS,
   evaluateVariantEligibility,
   normalizedCartLines,
   now,
@@ -13,17 +14,21 @@ import {
   deleteDraftOrder,
   fetchDraftOrder,
   fetchVariantForEligibility,
+  findOpenDraftOrderIdsByTag,
+  holdDraftTag,
   updateDraftOrder,
 } from "./shopify.ts";
 import {
   activateHold,
   archiveTerminalHolds,
+  claimAbandonedHold,
   findActiveHoldsByDraftOrderId,
   findActiveHoldsBySessionHash,
   findExpiredHolds,
   findHoldByIdempotencyKey,
   findHoldsByDraftOrderId,
   findLiveHoldBySessionVariant,
+  findStaleCreatingHolds,
   insertCreatingHold,
   markHoldCheckoutStarted,
   markHoldCompleted,
@@ -83,32 +88,48 @@ export async function createHold(request: Request, env: WorkerEnv, origin?: stri
   if (previous) return jsonResponse({ hold: publicHold(previous), sessionToken }, 200, origin);
 
   const existingVariantHold = await findLiveHoldBySessionVariant(env, sessionHash, variantId);
-  if (existingVariantHold) {
+  if (existingVariantHold?.status === "creating") {
+    if (!isStaleCreating(existingVariantHold)) return stillCreatingResponse(sessionToken, origin);
+    await failAbandonedHold(env, existingVariantHold.id);
+  } else if (existingVariantHold) {
     return jsonResponse({ hold: publicHold(existingVariantHold), sessionToken, alreadyHeld: true }, 200, origin);
   }
 
-  try {
-    const variant = await fetchVariantForEligibility(env, variantId);
-    const eligibility = evaluateVariantEligibility(variant, env.ELIGIBLE_PRODUCT_TAG);
-    if (!eligibility.eligible) return jsonResponse({ error: eligibility.message }, 409, origin);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Unable to check Shopify inventory.";
-    return jsonResponse({ error: message }, 502, origin);
+  // A stalled Add by another shopper no longer blocks the record, but fail its row
+  // before claiming: a late activateHold then returns null and that Add deletes its
+  // own draft, instead of both going active on one copy.
+  const staleCutoff = new Date(Date.now() - STALE_CREATING_MS).toISOString();
+  for (const stale of await findStaleCreatingHolds(env, staleCutoff)) {
+    if (stale.variant_id === variantId) await failAbandonedHold(env, stale.id);
   }
 
-  const existingSessionHolds = (await findActiveHoldsBySessionHash(env, sessionHash)).filter(
-    (candidate) => candidate.draft_order_id && candidate.expires_at && Date.parse(candidate.expires_at) > Date.now(),
-  );
-  if (existingSessionHolds.length >= 10) {
-    return jsonResponse({ error: "You can reserve up to 10 rare items at a time." }, 409, origin);
-  }
-
+  // Claim the record before reading Shopify stock. Shopify will reserve the same
+  // copy on two Draft Orders, so two Adds must never both pass the stock check.
   const holdId = crypto.randomUUID();
   const createdAt = now();
   try {
-    await insertCreatingHold(env, { holdId, variantId, sessionHash, idempotencyKey, createdAt });
+    const claimed = await insertCreatingHold(env, {
+      holdId,
+      variantId,
+      sessionHash,
+      idempotencyKey,
+      createdAt,
+      otherCreatingAfter: staleCutoff,
+    });
+    if (!claimed) {
+      // The Add holding the record may be this shopper's own, from another tab.
+      const own = await findLiveHoldBySessionVariant(env, sessionHash, variantId);
+      if (own?.status === "creating") return stillCreatingResponse(sessionToken, origin);
+      if (own) return jsonResponse({ hold: publicHold(own), sessionToken, alreadyHeld: true }, 200, origin);
+      return jsonResponse(
+        { sessionToken, error: "Someone else is reserving this record right now. Please try again in a moment." },
+        423,
+        origin,
+      );
+    }
   } catch {
     const existing = await findLiveHoldBySessionVariant(env, sessionHash, variantId);
+    if (existing?.status === "creating") return stillCreatingResponse(sessionToken, origin);
     return jsonResponse(
       { hold: existing ? publicHold(existing) : null, sessionToken, error: existing ? undefined : "Could not start this hold." },
       existing ? 200 : 409,
@@ -116,8 +137,27 @@ export async function createHold(request: Request, env: WorkerEnv, origin?: stri
     );
   }
 
+  const refuse = async (error: string, status: number) => {
+    await markHoldFailed(env, holdId, error);
+    return jsonResponse({ error }, status, origin);
+  };
+  try {
+    const variant = await fetchVariantForEligibility(env, variantId);
+    const eligibility = evaluateVariantEligibility(variant, env.ELIGIBLE_PRODUCT_TAG);
+    if (!eligibility.eligible) return refuse(eligibility.message, 409);
+  } catch (error) {
+    return refuse(error instanceof Error ? error.message : "Unable to check Shopify inventory.", 502);
+  }
+
+  const existingSessionHolds = (await findActiveHoldsBySessionHash(env, sessionHash)).filter(
+    (candidate) => candidate.draft_order_id && candidate.expires_at && Date.parse(candidate.expires_at) > Date.now(),
+  );
+  if (existingSessionHolds.length >= 10) return refuse("You can reserve up to 10 rare items at a time.", 409);
+
   const sharedDraft = existingSessionHolds[0];
   const expiresAt = sharedDraft?.expires_at || new Date(Date.now() + HOLD_DURATION_MS).toISOString();
+  // The Draft Order this Add created, once Shopify has returned it.
+  let createdDraftId: string | null = null;
   try {
     if (sharedDraft?.draft_order_id) {
       const mergedLineItems: NormalizedCartLine[] = [
@@ -130,26 +170,45 @@ export async function createHold(request: Request, env: WorkerEnv, origin?: stri
         draftOrderId: updatedDraft.id,
         draftOrderName: sharedDraft.draft_order_name || "",
         invoiceUrl: updatedDraft.invoiceUrl,
-        expiresAt: updatedDraft.reserveInventoryUntil || expiresAt,
+        expiresAt,
       });
+      if (!hold) {
+        await restoreSharedDraft(env, sharedDraft.draft_order_id, holdId);
+        return tookTooLongResponse(sessionToken, origin);
+      }
       await recordEvent(env, holdId, "created", JSON.stringify({ draftOrderId: updatedDraft.id, sharedDraft: true }));
-      return jsonResponse({ hold: hold && publicHold(hold), sessionToken }, 201, origin);
+      return jsonResponse({ hold: publicHold(hold), sessionToken }, 201, origin);
     }
 
-    const draft = await createDraftOrder(env, variantId, expiresAt);
+    const draft = await createDraftOrder(env, variantId, expiresAt, holdId);
+    createdDraftId = draft.id;
     const hold = await activateHold(env, {
       holdId,
       draftOrderId: draft.id,
       draftOrderName: draft.name,
       invoiceUrl: draft.invoiceUrl,
-      expiresAt: draft.reserveInventoryUntil,
+      expiresAt,
     });
+    if (!hold) {
+      // Cleanup gave up on this Add while Shopify was slow and may not have found this draft.
+      await deleteCreatedDraft(env, holdId, draft.id);
+      return tookTooLongResponse(sessionToken, origin);
+    }
     await recordEvent(env, holdId, "created", JSON.stringify({ draftOrderId: draft.id }));
-    return jsonResponse({ hold: hold && publicHold(hold), sessionToken }, 201, origin);
+    return jsonResponse({ hold: publicHold(hold), sessionToken }, 201, origin);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown Shopify error.";
-    await markHoldFailed(env, holdId, message);
-    await recordEvent(env, holdId, "failed", message);
+    if (!sharedDraft?.draft_order_id && !createdDraftId) {
+      // createDraftOrder failed, so Shopify may or may not have made the draft, and its
+      // search may not list it yet. Leave the row 'creating': abandoned-hold cleanup
+      // fails it and searches by tag once it is STALE_CREATING_MS old.
+      await recordHoldError(env, holdId, message);
+    } else {
+      await markHoldFailed(env, holdId, message);
+      await recordEvent(env, holdId, "failed", message);
+      if (createdDraftId) await deleteCreatedDraft(env, holdId, createdDraftId);
+      else if (sharedDraft?.draft_order_id) await restoreSharedDraft(env, sharedDraft.draft_order_id, holdId);
+    }
     return jsonResponse({ error: "Shopify could not create the hold. No checkout link was issued." }, 502, origin);
   }
 }
@@ -183,7 +242,7 @@ export async function prepareCheckout(request: Request, hold: Hold, env: WorkerE
       await recordHoldError(env, hold.id, "Draft Order invoice was not ready after polling.");
       return jsonResponse(
         { error: "Shopify is still preparing your secure checkout. Please click Checkout again in a moment." },
-        503,
+        423,
         origin,
       );
     }
@@ -194,7 +253,7 @@ export async function prepareCheckout(request: Request, hold: Hold, env: WorkerE
       "checkout_prepared",
       JSON.stringify({ lineCount: lineItems.length, heldCount: heldVariantIds.length }),
     );
-    return jsonResponse({ checkoutUrl: readyDraft.invoiceUrl, expiresAt: readyDraft.reserveInventoryUntil }, 200, origin);
+    return jsonResponse({ checkoutUrl: readyDraft.invoiceUrl, expiresAt: hold.expires_at }, 200, origin);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Shopify could not prepare checkout.";
     await recordHoldError(env, hold.id, message);
@@ -313,7 +372,84 @@ export async function completeHold(hold: Hold, env: WorkerEnv, origin?: string):
   }
 }
 
+function isStaleCreating(hold: Hold): boolean {
+  return Date.parse(hold.created_at) <= Date.now() - STALE_CREATING_MS;
+}
+
+function stillCreatingResponse(sessionToken: string, origin?: string): Response {
+  return jsonResponse(
+    { sessionToken, error: "Your reservation is still being set up. Please try again in a moment." },
+    423,
+    origin,
+  );
+}
+
+function tookTooLongResponse(sessionToken: string, origin?: string): Response {
+  return jsonResponse({ sessionToken, error: "Reserving took too long. Please try again." }, 423, origin);
+}
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+// Deletes a Draft Order this Add created but could not hand to a hold.
+async function deleteCreatedDraft(env: WorkerEnv, holdId: string, draftOrderId: string): Promise<void> {
+  try {
+    await deleteDraftOrder(env, draftOrderId);
+    await recordEvent(env, holdId, "orphan_draft_deleted", JSON.stringify({ draftOrderId }));
+  } catch (error) {
+    // Abandoned-hold cleanup may already have deleted it.
+    if (/draft order not found/i.test(errorText(error))) return;
+    await recordEvent(env, holdId, "orphan_draft_cleanup_failed", errorText(error));
+  }
+}
+
+// Rebuilds a shared Draft Order from the holds active on it now, so a line this Add
+// added never reserves stock without a hold behind it, and lines that other holds
+// added or released meanwhile stay as D1 records them.
+async function restoreSharedDraft(env: WorkerEnv, draftOrderId: string, holdId: string): Promise<void> {
+  try {
+    const remaining = (await findActiveHoldsByDraftOrderId(env, draftOrderId)).filter(
+      (candidate) => candidate.id !== holdId && candidate.expires_at && Date.parse(candidate.expires_at) > Date.now(),
+    );
+    if (remaining.length) {
+      await updateDraftOrder(
+        env,
+        draftOrderId,
+        remaining.map((candidate) => ({ variantId: candidate.variant_id, quantity: 1 })),
+        remaining[0].expires_at!,
+      );
+    } else {
+      await deleteDraftOrder(env, draftOrderId);
+    }
+  } catch (error) {
+    await recordEvent(env, holdId, "orphan_draft_cleanup_failed", errorText(error));
+  }
+}
+
+// The request that created this row ended before it could record the Draft Order.
+// No checkout link was issued for it.
+async function failAbandonedHold(env: WorkerEnv, holdId: string): Promise<void> {
+  if (!(await claimAbandonedHold(env, holdId))) return;
+  await recordEvent(env, holdId, "failed", "Abandoned while creating.");
+  await deleteOrphanDraft(env, holdId);
+}
+
+// Deletes the Draft Order Shopify made for this hold, found by its hold tag, so the
+// copy goes back on sale now. If that fails, Shopify still frees it at its own deadline.
+async function deleteOrphanDraft(env: WorkerEnv, holdId: string): Promise<void> {
+  try {
+    for (const draftOrderId of await findOpenDraftOrderIdsByTag(env, holdDraftTag(holdId))) {
+      await deleteDraftOrder(env, draftOrderId);
+      await recordEvent(env, holdId, "orphan_draft_deleted", JSON.stringify({ draftOrderId }));
+    }
+  } catch (error) {
+    await recordEvent(env, holdId, "orphan_draft_cleanup_failed", error instanceof Error ? error.message : String(error));
+  }
+}
+
 export async function reconcileExpired(env: WorkerEnv): Promise<number> {
+  for (const hold of await findStaleCreatingHolds(env, new Date(Date.now() - STALE_CREATING_MS).toISOString())) {
+    await failAbandonedHold(env, hold.id);
+  }
   const expired = await findExpiredHolds(env, now());
   let released = 0;
   for (const hold of expired) {

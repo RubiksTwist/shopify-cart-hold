@@ -102,6 +102,13 @@ export async function findExpiredHolds(env: WorkerEnv, timestamp: string): Promi
   return expired.results;
 }
 
+export async function findStaleCreatingHolds(env: WorkerEnv, createdBefore: string): Promise<Hold[]> {
+  const rows = await env.DB.prepare(`SELECT ${HOLD_COLUMNS} FROM holds WHERE status = 'creating' AND created_at <= ?`)
+    .bind(createdBefore)
+    .all<Hold>();
+  return rows.results;
+}
+
 export async function countActiveHoldsByVariant(env: WorkerEnv): Promise<Map<string, number>> {
   const rows = await env.DB.prepare(
     "SELECT variant_id, COUNT(*) AS quantity FROM holds WHERE status = 'active' AND released_at IS NULL AND expires_at > ? GROUP BY variant_id",
@@ -113,10 +120,21 @@ export async function countActiveHoldsByVariant(env: WorkerEnv): Promise<Map<str
 
 export async function insertCreatingHold(
   env: WorkerEnv,
-  params: { holdId: string; variantId: string; sessionHash: string; idempotencyKey: string; createdAt: string },
-): Promise<void> {
-  await env.DB.prepare(
-    "INSERT INTO holds (id, shop_domain, variant_id, session_hash, idempotency_key, status, created_at) VALUES (?, ?, ?, ?, ?, 'creating', ?)",
+  params: {
+    holdId: string;
+    variantId: string;
+    sessionHash: string;
+    idempotencyKey: string;
+    createdAt: string;
+    otherCreatingAfter: string;
+  },
+): Promise<boolean> {
+  // One statement, so D1 applies it atomically: no row when another Add for this
+  // record is still creating (and younger than the abandon cutoff).
+  const result = await env.DB.prepare(
+    `INSERT INTO holds (id, shop_domain, variant_id, session_hash, idempotency_key, status, created_at)
+     SELECT ?, ?, ?, ?, ?, 'creating', ?
+     WHERE NOT EXISTS (SELECT 1 FROM holds WHERE variant_id = ? AND status = 'creating' AND created_at > ?)`,
   )
     .bind(
       params.holdId,
@@ -125,19 +143,24 @@ export async function insertCreatingHold(
       params.sessionHash,
       params.idempotencyKey,
       params.createdAt,
+      params.variantId,
+      params.otherCreatingAfter,
     )
     .run();
+  return result.meta.changes === 1;
 }
 
 export async function activateHold(
   env: WorkerEnv,
   params: { holdId: string; draftOrderId: string; draftOrderName: string; invoiceUrl: string; expiresAt: string },
 ): Promise<Hold | null> {
-  await env.DB.prepare(
-    "UPDATE holds SET draft_order_id = ?, draft_order_name = ?, invoice_url = ?, status = 'active', expires_at = ?, last_error = NULL WHERE id = ?",
+  // Null when the row is no longer 'creating': cleanup gave up on it while Shopify was slow.
+  const result = await env.DB.prepare(
+    "UPDATE holds SET draft_order_id = ?, draft_order_name = ?, invoice_url = ?, status = 'active', expires_at = ?, last_error = NULL WHERE id = ? AND status = 'creating'",
   )
     .bind(params.draftOrderId, params.draftOrderName, params.invoiceUrl, params.expiresAt, params.holdId)
     .run();
+  if (result.meta.changes !== 1) return null;
   return findHoldById(env, params.holdId);
 }
 
@@ -145,6 +168,16 @@ export async function markHoldFailed(env: WorkerEnv, holdId: string, errorMessag
   await env.DB.prepare("UPDATE holds SET status = 'failed', last_error = ? WHERE id = ?")
     .bind(errorMessage, holdId)
     .run();
+}
+
+// True only for the one caller that moves the row out of 'creating'.
+export async function claimAbandonedHold(env: WorkerEnv, holdId: string): Promise<boolean> {
+  const result = await env.DB.prepare(
+    "UPDATE holds SET status = 'failed', last_error = 'Hold creation did not finish.' WHERE id = ? AND status = 'creating'",
+  )
+    .bind(holdId)
+    .run();
+  return result.meta.changes === 1;
 }
 
 export async function markHoldResolved(
