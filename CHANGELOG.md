@@ -4,7 +4,7 @@ Each version is a Git tag on `main` and matches exactly one deployment of the ho
 
 ## v1.2.0 — 2026-11-23
 
-Deployed: Worker `PENDING` (`fusetron-hold-test`). Theme extension unchanged: `fusetron-draft-holds-test-26`. Needs D1 migration `0005_session_locks.sql`, applied before the Worker.
+Deployed: Worker `91d88377-a8b7-44a7-9e7a-6633967e37f7` (`fusetron-hold-test`), 2026-11-23, cron `*/5 * * * *`. Theme extension unchanged: `fusetron-draft-holds-test-26`. Needs D1 migration `0005_session_locks.sql`, applied before the Worker.
 
 Fixed in the hold Worker:
 

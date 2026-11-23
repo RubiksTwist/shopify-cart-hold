@@ -8,6 +8,16 @@ Fixtures: R is GATE - The Numbers, variant 45065195421915, $23. N is INSTANT - I
 
 ## Latest deployed results
 
+Worker `91d88377-a8b7-44a7-9e7a-6633967e37f7` (v1.2.0) is deployed with extension `fusetron-draft-holds-test-26` (unchanged), on 2026-11-23, after D1 migration `0005_session_locks`. It fixes F17 and F18, which both failed live on `fe7fcbd3` first. Three independent reviews shaped the fix; see CHANGELOG v1.2.0.
+
+- **F17** (`2026-11-23T05-29-38Z-pair`): two records added at once by one shopper landed on one Draft Order (`#D90`), Shopify reported both reserved, no session lock was left, and both were released. On `fe7fcbd3` the same run made `#D87` and `#D88`.
+- **F18** (`2026-11-23T05-29-51Z-checkout-grace`): with checkout started, the hold stayed active and reserved 1 minute past its deadline, then expired and freed the copy once 11 minutes past it. The script moved only its own hold's deadline in D1. On `fe7fcbd3` the draft (`#D89`) was deleted 2 s after the deadline.
+- **Regression** (`2026-11-23T05-30-*`, `05-31-*`): `service-guards`, `product-page`, `reserve-release`, `mixed-checkout`, `race` (201 and 423), `label-after-release` (Add to cart back after 11 s) and `cutoff-recovery` (orphan deleted, Add to cart back after 86 s) all passed. Afterwards: no live holds, no session locks, and no cleanup failures. No payment was made.
+
+Tests: 73 Worker and 7 storefront.
+
+### Previous: Worker `fe7fcbd3` + extension `test-26`
+
 Worker `fe7fcbd3-31f5-4bbe-983c-d247cd37ce62` and extension `fusetron-draft-holds-test-26` are deployed (2026-11-22). Before release, both were byte-compared with the local source. Two independent reviews found the defects fixed here. Worker `96f00e10` fixed the first review's findings. A second review of that delta found more, which `d9ba02f8` and `fe7fcbd3` fix:
 
 - **Shared-draft rollback.** A slow Add's rollback wrote back a list of items taken 60 s or more earlier, which could re-reserve a released sibling's copy or drop a new one. It now rebuilds the draft from the holds active at rollback time. This is covered by a unit test only, because live testing would need Shopify to stall for 60 s.
@@ -192,8 +202,8 @@ The first checkout navigation returned `This invoice is not available yet, pleas
 | F14 | Repeated idempotency key | Same operation once; key cannot disclose another session's hold | Same-session covered; cross-session collision pending |
 | F15 | Background rendering | No self-triggered request loop or duplicated timers | Pending |
 | F16 | Mobile / desktop / keyboard / screen reader | Drawer, remove, timer and errors usable | Pending |
-| F17 | One shopper adds two different records at the same instant | Both held on one Draft Order and both reserved in Shopify | Failed live on `fe7fcbd3` (two Draft Orders, `#D87` and `#D88`); fix pending deploy |
-| F18 | Shopper starts checkout, then the 10-minute deadline passes | Draft Order kept for the 10-minute checkout grace, then deleted | Failed live on `fe7fcbd3` (`#D89` deleted 2 s after the deadline); fix pending deploy |
+| F17 | One shopper adds two different records at the same instant | Both held on one Draft Order and both reserved in Shopify | Failed live on `fe7fcbd3` (`#D87`, `#D88`); passed live on `91d88377` (`#D90`) |
+| F18 | Shopper starts checkout, then the 10-minute deadline passes | Draft Order kept for the 10-minute checkout grace, then deleted | Failed live on `fe7fcbd3` (`#D89` deleted 2 s after the deadline); passed live on `91d88377` |
 
 ## Repeatable checks
 
