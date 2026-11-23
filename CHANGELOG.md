@@ -6,6 +6,7 @@ Each version is a Git tag on `main` and matches exactly one deployment of the ho
 
 - `theme-patches/cart-drawer-hold.patch` is now the exact, `git apply`-able diff that was made to the store's theme (two files), replacing a hand-written description. Nothing is deployed by this change.
 - CI now runs the checks this file and `RELEASING.md` rely on: the hold Worker's tests and typecheck, and the storefront cart-hold tests. The Shopify template's workflows (template CI, CLA, JavaScript-branch conversion, issue triage) are removed, and Dependabot now watches `hold-worker/` and GitHub Actions instead of the template app. Nothing is deployed by this change.
+- A fresh `npm ci` at the repo root works again. `prisma` and `@prisma/client` go from 6.16.3 to 6.19.3, which `@shopify/shopify-app-session-storage-prisma` 9 requires. This install provides the Shopify CLI used to deploy the theme extension, and CI now checks it. The Shopify template's community files (CODEOWNERS, contributing guide with its CLA, code of conduct, issue template) are removed, and the pull request template matches this repo.
 
 ## v1.1.0 — 2026-11-22
 

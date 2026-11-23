@@ -1,34 +1,14 @@
-<!--
-  ☝️How to write a good PR title:
-  - Prefix it with [Feature] (if applicable)
-  - Start with a verb, for example: Add, Delete, Improve, Fix…
-  - Give as much context as necessary and as little as possible
-  - Prefix it with [WIP] while it’s a work in progress
--->
+## Why
 
-### WHY are these changes introduced?
+<!-- The problem this solves, for shoppers or for whoever maintains the hold. -->
 
-Fixes #0000 <!-- link to issue if one exists -->
+## What changes
 
-<!--
-  Context about the problem that’s being addressed.
--->
+## Verification
 
-### WHAT is this pull request doing?
+<!-- What you ran and what it printed. CI runs the Worker tests, typecheck and storefront tests. Say which live journeys you ran, if any. -->
 
-<!--
-  Summary of the changes committed.
-  Before / after screenshots appreciated for UI changes.
--->
+## Checklist
 
-### Test this PR
-
-```bash
-shopify app init --template=https://github.com/Shopify/shopify-app-template-react-router#<your-branch-name>
-```
-
-### Checklist
-
-- [ ] I have made changes to the `README.md` file and other related documentation, if applicable
-- [ ] I have added an entry to `CHANGELOG.md`
-- [ ] I'm aware I need to create a new release when this PR is merged
+- [ ] `CHANGELOG.md` has an entry under "Unreleased"
+- [ ] If this changes what gets deployed, the next release follows `RELEASING.md`
