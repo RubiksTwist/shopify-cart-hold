@@ -8,11 +8,23 @@
 } from "./types.ts";
 
 export const HOLD_DURATION_MS = 10 * 60 * 1000;
-// Shopify keeps reserving past the shopper's deadline so the Worker deletes the
-// Draft Order (15-minute cron, or sooner on any request) while the copy is still
-// reserved. If Shopify freed it first, another shopper could reserve the copy
-// while the expired invoice is still payable.
-export const SHOPIFY_RESERVE_GRACE_MS = 20 * 60 * 1000;
+// A Draft Order whose checkout has started is kept this long past the shopper's
+// deadline, so a shopper paying at the last minute can finish.
+export const CHECKOUT_GRACE_MS = 10 * 60 * 1000;
+// Shopify keeps reserving past the shopper's deadline and the checkout grace, so
+// the Worker deletes the Draft Order (5-minute cron, or sooner on any request)
+// while the copy is still reserved, even if two cron runs are skipped. If Shopify
+// freed it first, another shopper could reserve the copy while the expired invoice
+// is still payable.
+export const SHOPIFY_RESERVE_GRACE_MS = CHECKOUT_GRACE_MS + 20 * 60 * 1000;
+// Requests that change a shopper's shared Draft Order take turns. A request waits
+// this long for its turn, and a lock whose request was cut off frees itself after
+// the lease. Every Shopify call times out, and checkout stops polling after
+// READY_POLL_BUDGET_MS, so a request finishes well inside its lease.
+export const SESSION_LOCK_WAIT_MS = 4 * 1000;
+export const SESSION_LOCK_LEASE_MS = 60 * 1000;
+export const SHOPIFY_FETCH_TIMEOUT_MS = 6 * 1000;
+export const READY_POLL_BUDGET_MS = 10 * 1000;
 // A 'creating' hold whose request never finished (the invocation was cut off) is
 // abandoned after this long. Every other Add of the record waits on it until
 // then, so keep it short; activateHold refuses a row cleanup already failed, so

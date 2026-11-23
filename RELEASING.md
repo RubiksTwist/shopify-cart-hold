@@ -37,4 +37,4 @@ Roll back to the deployments listed for the previous version in `CHANGELOG.md`:
 - **Worker:** `cd hold-worker && npx wrangler rollback <worker version id>`
 - **Extension:** `npx shopify app release --config shopify.app.test.toml --version=<extension version> --allow-updates`
 
-A rollback does not undo a D1 migration. Both v1.0.0 and v1.1.0 run on migrations 0001 to 0004, so rolling back between them is safe. Before rolling back past a newer migration, read what it changed. 0003 and 0004 only add columns and an index, but 0002 replaced a unique index.
+A rollback does not undo a D1 migration. Both v1.0.0 and v1.1.0 run on migrations 0001 to 0004, so rolling back between them is safe. Before rolling back past a newer migration, read what it changed. 0003 and 0004 only add columns and an index, but 0002 replaced a unique index. 0005 only adds the `session_locks` table, which older Workers ignore.

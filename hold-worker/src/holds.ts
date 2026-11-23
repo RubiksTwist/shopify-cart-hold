@@ -1,5 +1,8 @@
 ﻿import {
   HOLD_DURATION_MS,
+  READY_POLL_BUDGET_MS,
+  SESSION_LOCK_LEASE_MS,
+  SESSION_LOCK_WAIT_MS,
   STALE_CREATING_MS,
   evaluateVariantEligibility,
   normalizedCartLines,
@@ -23,19 +26,25 @@ import {
   archiveTerminalHolds,
   claimAbandonedHold,
   findActiveHoldsByDraftOrderId,
+  draftInCheckoutGrace,
   findActiveHoldsBySessionHash,
   findExpiredHolds,
+  findHoldById,
   findHoldByIdempotencyKey,
   findHoldsByDraftOrderId,
   findLiveHoldBySessionVariant,
+  findReleaseRequestedHolds,
   findStaleCreatingHolds,
   insertCreatingHold,
   markHoldCheckoutStarted,
   markHoldCompleted,
   markHoldFailed,
+  markHoldReleaseRequested,
   markHoldResolved,
   recordEvent,
   recordHoldError,
+  tryLockSession,
+  unlockSession,
 } from "./store.ts";
 import type { CartLineInput, DraftOrderNode, Hold, NormalizedCartLine, ResolvableHoldStatus, WorkerEnv } from "./types.ts";
 
@@ -49,7 +58,8 @@ function sleep(ms: number): Promise<void> {
 async function waitForDraftOrderReady(env: WorkerEnv, initial: DraftOrderNode): Promise<DraftOrderNode | null> {
   if (initial.ready !== false) return initial;
   let current: DraftOrderNode | null = initial;
-  for (let attempt = 0; attempt < READY_POLL_ATTEMPTS; attempt += 1) {
+  const giveUpAt = Date.now() + READY_POLL_BUDGET_MS;
+  for (let attempt = 0; attempt < READY_POLL_ATTEMPTS && Date.now() < giveUpAt; attempt += 1) {
     await sleep(READY_POLL_DELAY_MS);
     current = await fetchDraftOrder(env, initial.id);
     if (!current) return null;
@@ -92,7 +102,7 @@ export async function createHold(request: Request, env: WorkerEnv, origin?: stri
     if (!isStaleCreating(existingVariantHold)) return stillCreatingResponse(sessionToken, origin);
     await failAbandonedHold(env, existingVariantHold.id);
   } else if (existingVariantHold) {
-    return jsonResponse({ hold: publicHold(existingVariantHold), sessionToken, alreadyHeld: true }, 200, origin);
+    return alreadyHeldResponse(existingVariantHold, sessionToken, origin);
   }
 
   // A stalled Add by another shopper no longer blocks the record, but fail its row
@@ -120,7 +130,7 @@ export async function createHold(request: Request, env: WorkerEnv, origin?: stri
       // The Add holding the record may be this shopper's own, from another tab.
       const own = await findLiveHoldBySessionVariant(env, sessionHash, variantId);
       if (own?.status === "creating") return stillCreatingResponse(sessionToken, origin);
-      if (own) return jsonResponse({ hold: publicHold(own), sessionToken, alreadyHeld: true }, 200, origin);
+      if (own) return alreadyHeldResponse(own, sessionToken, origin);
       return jsonResponse(
         { sessionToken, error: "Someone else is reserving this record right now. Please try again in a moment." },
         423,
@@ -149,6 +159,26 @@ export async function createHold(request: Request, env: WorkerEnv, origin?: stri
     return refuse(error instanceof Error ? error.message : "Unable to check Shopify inventory.", 502);
   }
 
+  return withSessionLock(
+    env,
+    sessionHash,
+    () => refuse("Your other reservation is still being updated. Please try again in a moment.", 423),
+    () => reserveOnSessionDraft(env, holdId, variantId, sessionHash, sessionToken, refuse, origin),
+  );
+}
+
+// Adds the claimed record to the shopper's shared Draft Order, or creates one.
+// Runs under the session lock: the lines written here are the shopper's holds as
+// D1 has them now, and no other request writes this draft until it finishes.
+async function reserveOnSessionDraft(
+  env: WorkerEnv,
+  holdId: string,
+  variantId: string,
+  sessionHash: string,
+  sessionToken: string,
+  refuse: (error: string, status: number) => Promise<Response>,
+  origin?: string,
+): Promise<Response> {
   const existingSessionHolds = (await findActiveHoldsBySessionHash(env, sessionHash)).filter(
     (candidate) => candidate.draft_order_id && candidate.expires_at && Date.parse(candidate.expires_at) > Date.now(),
   );
@@ -214,6 +244,16 @@ export async function createHold(request: Request, env: WorkerEnv, origin?: stri
 }
 
 export async function prepareCheckout(request: Request, hold: Hold, env: WorkerEnv, origin?: string): Promise<Response> {
+  return withSessionLock(
+    env,
+    hold.session_hash,
+    () => jsonResponse({ error: "Your reservation is being updated. Please click Checkout again in a moment." }, 423, origin),
+    // Another request may have changed the hold while this one waited.
+    async () => prepareCheckoutOnDraft(request, (await findHoldById(env, hold.id)) ?? hold, env, origin),
+  );
+}
+
+async function prepareCheckoutOnDraft(request: Request, hold: Hold, env: WorkerEnv, origin?: string): Promise<Response> {
   const input = await request.json<{ cartItems?: CartLineInput[]; note?: string | null }>().catch(() => null);
   if (!Array.isArray(input?.cartItems)) {
     return jsonResponse({ error: "Your cart could not be read. Please try again." }, 400, origin);
@@ -247,6 +287,7 @@ export async function prepareCheckout(request: Request, hold: Hold, env: WorkerE
       );
     }
     await Promise.all(activeDraftHolds.map((candidate) => markHoldCheckoutStarted(env, candidate.id)));
+    await settlePendingReleases(env, hold.draft_order_id);
     await recordEvent(
       env,
       hold.id,
@@ -312,6 +353,37 @@ export async function resolveHold(
   env: WorkerEnv,
   status: ResolvableHoldStatus,
   origin?: string,
+  // The expiry pass runs in the background and is cut off 30 s after the response,
+  // so it skips a busy shopper instead of waiting; the next pass retries.
+  { waitForLock = true }: { waitForLock?: boolean } = {},
+): Promise<Response> {
+  if (hold.status !== "active" || !hold.draft_order_id) return jsonResponse({ hold: publicHold(hold) }, 200, origin);
+  return withSessionLock(
+    env,
+    hold.session_hash,
+    () => jsonResponse({ error: "Your reservation is being updated. Please try again in a moment." }, 423, origin),
+    async () => {
+      // Another request may have released, expired or completed it while this one waited.
+      const current = await findHoldById(env, hold.id);
+      const resolvable = ["active", "expired", "release_requested"];
+      if (!current || current.released_at || !resolvable.includes(current.status)) {
+        return jsonResponse({ hold: current && publicHold(current) }, 200, origin);
+      }
+      // A checkout that finished while this expiry waited for the lock starts the grace.
+      if (status === "expired" && current.draft_order_id && (await draftInCheckoutGrace(env, current.draft_order_id, now()))) {
+        return jsonResponse({ hold: publicHold(current) }, 200, origin);
+      }
+      return resolveHoldOnDraft({ ...current, status: "active" }, env, status, origin);
+    },
+    waitForLock ? SESSION_LOCK_WAIT_MS : 0,
+  );
+}
+
+async function resolveHoldOnDraft(
+  hold: Hold,
+  env: WorkerEnv,
+  status: ResolvableHoldStatus,
+  origin?: string,
 ): Promise<Response> {
   if (hold.status !== "active" || !hold.draft_order_id) return jsonResponse({ hold: publicHold(hold) }, 200, origin);
   const resolvedAt = now();
@@ -346,6 +418,14 @@ export async function resolveHold(
       const updated = await markHoldResolved(env, hold.id, status, resolvedAt);
       await recordEvent(env, hold.id, status, "Draft Order was already removed; reconciled the reservation record.");
       return jsonResponse({ hold: updated && publicHold(updated) }, 200, origin);
+    }
+    if (status !== "completed" && isTimeout(error)) {
+      // Shopify may have applied the change after the Worker stopped waiting, so the
+      // copy may already be free. Stop treating the hold as active (it leaves checkout
+      // and the storefront); the expiry pass rebuilds the draft from D1 and finishes.
+      const pending = await markHoldReleaseRequested(env, hold.id, message);
+      await recordEvent(env, hold.id, "release_pending", message);
+      return jsonResponse({ hold: pending && publicHold(pending) }, 200, origin);
     }
     await recordHoldError(env, hold.id, message);
     return jsonResponse({ error: "Shopify could not resolve this demo hold yet." }, 502, origin);
@@ -384,11 +464,63 @@ function stillCreatingResponse(sessionToken: string, origin?: string): Response 
   );
 }
 
+// A hold past its deadline is closing: kept for a checkout that is still open, or
+// about to be expired. Don't report it as a reservation the shopper still has.
+function alreadyHeldResponse(hold: Hold, sessionToken: string, origin?: string): Response {
+  if (hold.status === "release_requested" || (hold.expires_at && Date.parse(hold.expires_at) <= Date.now())) {
+    return jsonResponse(
+      { sessionToken, error: "Your earlier reservation of this record is still being closed. Please try again in a few minutes." },
+      423,
+      origin,
+    );
+  }
+  return jsonResponse({ hold: publicHold(hold), sessionToken, alreadyHeld: true }, 200, origin);
+}
+
 function tookTooLongResponse(sessionToken: string, origin?: string): Response {
   return jsonResponse({ sessionToken, error: "Reserving took too long. Please try again." }, 423, origin);
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+// A Shopify call the Worker stopped waiting for (SHOPIFY_FETCH_TIMEOUT_MS).
+const isTimeout = (error: unknown) => error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+
+const SESSION_LOCK_RETRY_MS = 100;
+
+// Checkout just rewrote this Draft Order from its active holds, so a release still
+// pending on it is done. Finishing it later would rewrite the draft again and drop
+// the cart items checkout added.
+async function settlePendingReleases(env: WorkerEnv, draftOrderId: string): Promise<void> {
+  for (const pending of await findHoldsByDraftOrderId(env, draftOrderId)) {
+    if (pending.status !== "release_requested" || pending.released_at) continue;
+    await markHoldResolved(env, pending.id, "released", now());
+    await recordEvent(env, pending.id, "released", "Checkout rewrote the Draft Order without it.");
+  }
+}
+
+// Runs fn while holding the shopper's session lock. Shopify replaces a Draft Order's
+// lines on every update, so two requests writing one shopper's draft at once can
+// drop a held record or keep a released one. onBusy answers when the lock does not
+// come free within SESSION_LOCK_WAIT_MS.
+async function withSessionLock(
+  env: WorkerEnv,
+  sessionHash: string,
+  onBusy: () => Response | Promise<Response>,
+  fn: () => Promise<Response>,
+  waitMs = SESSION_LOCK_WAIT_MS,
+): Promise<Response> {
+  const token = crypto.randomUUID();
+  const giveUpAt = Date.now() + waitMs;
+  while (!(await tryLockSession(env, sessionHash, token, SESSION_LOCK_LEASE_MS))) {
+    if (Date.now() >= giveUpAt) return onBusy();
+    await sleep(SESSION_LOCK_RETRY_MS);
+  }
+  try {
+    return await fn();
+  } finally {
+    await unlockSession(env, sessionHash, token);
+  }
+}
 
 // Deletes a Draft Order this Add created but could not hand to a hold.
 async function deleteCreatedDraft(env: WorkerEnv, holdId: string, draftOrderId: string): Promise<void> {
@@ -453,8 +585,13 @@ export async function reconcileExpired(env: WorkerEnv): Promise<number> {
   const expired = await findExpiredHolds(env, now());
   let released = 0;
   for (const hold of expired) {
-    const result = await resolveHold({ ...hold, status: "active" }, env, "expired");
+    const result = await resolveHold({ ...hold, status: "active" }, env, "expired", undefined, { waitForLock: false });
     if (result.ok) released += 1;
+  }
+  // Releases whose Shopify call timed out: finish them from what D1 holds now.
+  for (const hold of await findReleaseRequestedHolds(env)) {
+    const status = hold.expires_at && Date.parse(hold.expires_at) <= Date.now() ? "expired" : "released";
+    await resolveHold({ ...hold, status: "active" }, env, status, undefined, { waitForLock: false });
   }
   return released;
 }

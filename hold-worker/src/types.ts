@@ -26,6 +26,7 @@ export type ShopifyAccessToken = { value: string; expiresAt: number };
 export type Hold = {
   id: string;
   variant_id: string;
+  session_hash: string;
   draft_order_id: string | null;
   draft_order_name: string | null;
   invoice_url: string | null;
