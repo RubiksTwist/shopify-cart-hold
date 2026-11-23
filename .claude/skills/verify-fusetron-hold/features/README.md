@@ -35,7 +35,7 @@ Each feature file starts with an H1 and one paragraph, then four H2s in order: `
 | [Reserve and release](./reserve-and-release.md) | `reserve-release` | yes | 2026-11-22, `verification/runs/2026-11-22T22-26-24Z-reserve-release` |
 | [Mixed cart checkout handoff](./mixed-cart-checkout.md) | `mixed-checkout` | yes | 2026-11-22, `verification/runs/2026-11-22T22-26-35Z-mixed-checkout` |
 | [Last-copy contention and recovery](./last-copy-contention.md) | `race.mjs`, `label-after-release.mjs`, `cutoff-recovery.mjs` | yes | 2026-11-22, `verification/runs/2026-11-22T22-27-27Z-race`, `…22-27-37Z-label-after-release`, `…22-28-00Z-cutoff-recovery` |
-| [Shared Draft Order and checkout grace](./shared-draft-and-checkout-grace.md) | `pair.mjs`, `checkout-grace.mjs` | yes | failed on `fe7fcbd3` as expected (2026-11-23); pending on the fix |
+| [Shared Draft Order and checkout grace](./shared-draft-and-checkout-grace.md) | `pair.mjs`, `checkout-grace.mjs` | yes | 2026-11-23, `verification/runs/2026-11-23T05-29-38Z-pair`, `…05-29-51Z-checkout-grace` |
 | [Hold service guards](./service-guards.md) | `service-guards` | no | 2026-11-22, local and deployed |
 
 Not yet mapped, with case IDs from `cart-test-matrix.md`:
