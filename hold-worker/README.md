@@ -1,47 +1,60 @@
 # Fusetron hold Worker
 
-This is the Cloudflare Worker and D1-backed development-store hold service. It is separate from the existing Shopify admin prototype.
+The Cloudflare Worker `fusetron-hold-test` behind the 10-minute record hold. It answers the storefront through Shopify's App Proxy, keeps hold records in the D1 database `fusetronsound`, and reserves stock with Shopify Draft Orders.
 
-## Before deployment
+## Configuration
 
-1. Install dependencies with `npm install`.
-2. Create the D1 database with `npx wrangler d1 create fusetron-hold-test`.
-3. Copy the returned database ID into `wrangler.jsonc`.
-4. Apply the schema with `npx wrangler d1 migrations apply fusetron-hold-test --remote`.
-5. Add these Cloudflare Worker secrets:
-   - `SHOPIFY_STORE_DOMAIN` — the development store domain, such as `example.myshopify.com`.
-   - `SHOPIFY_CLIENT_ID` — the Shopify app client ID.
-   - `SHOPIFY_CLIENT_SECRET` — the Shopify app client secret.
-   - `SHOPIFY_REFRESH_TOKEN` — the shop's long-lived refresh credential.
-6. Set `ALLOWED_ORIGIN` in `wrangler.jsonc` to the actual test storefront origin before deploying.
-7. Optionally set `ELIGIBLE_PRODUCT_TAG` in `wrangler.jsonc`. It defaults to `on-hold` and is verified server-side before a reservation is created.
+`wrangler.jsonc` sets these as plain variables:
 
-The Worker exchanges the refresh credential for a short-lived Admin API token and refreshes it automatically before expiry. Never put any Shopify credential in this repository or in a browser.
+- `SHOPIFY_STORE_DOMAIN` is the one store the Worker serves. Proxy requests from any other shop are rejected.
+- `SHOPIFY_CLIENT_ID` is the client ID of the Shopify app in `../shopify.app.test.toml`.
+- `ALLOWED_ORIGIN` lists the storefront origins whose browser requests the Worker accepts. A request with any other `Origin` header gets 403.
+- `ELIGIBLE_PRODUCT_TAG` is the product tag that makes a record reservable. It defaults to `on-hold`.
+- `SHOPIFY_API_VERSION` is the Admin API version.
 
-For the production response and prevention plan for an expired Shopify token, see [the authentication runbook](PRODUCTION_AUTH_RUNBOOK.md).
+One Cloudflare secret is required:
 
-## Local check
+- `SHOPIFY_CLIENT_SECRET` is the app's client secret. It verifies App Proxy and webhook signatures and gets Admin API tokens.
 
-Run `npm run typecheck`, then `npm run dev`. `GET /health` should return `{ "ok": true }`.
+`ALLOW_DEMO_ROUTES=true` turns on the `/test` and `/demo/*` pages. Leave it unset in production.
 
-## Important test limitation
+Never put a Shopify credential in this repository or in a browser.
 
-The release endpoint requests that Shopify move the Draft Order's reservation deadline to the present time and records `release_requested`. The scheduled reconciliation marks the record final once the deadline has passed. The first test must confirm Shopify releases the actual inventory as expected before this is shown to customers.
+## Admin API token
 
-## Reservation retention
+The Worker gets an Admin API token from Shopify with the client credentials grant (`client_id` and `client_secret`). It keeps the token in memory, gets a new one a minute before it expires, and retries a call once after a 401 with a fresh token. Nothing about the token is stored in D1. See [the authentication runbook](PRODUCTION_AUTH_RUNBOOK.md) for what to do when Shopify rejects it.
 
-Reservation and event records are retained indefinitely for future reporting and audit work. Thirty days after a hold reaches a terminal state (`released`, `expired`, `completed`, or `failed`), the scheduled Worker marks it with `archived_at`. Archiving is only an operational label: it does not delete the hold, its Shopify references, or its `hold_events` history. Active and in-progress holds are never archived.
+## Holds
 
-## Cart-drawer integration
+- A hold lasts 10 minutes. A shopper can hold up to 10 distinct records, one copy each.
+- All of one shopper's holds share one Draft Order. Requests that change it take turns through a per-shopper lock in D1.
+- Checkout sends every active hold plus the shopper's ordinary cart lines to that Draft Order and returns its invoice URL.
+- Releasing a hold removes its line from the Draft Order, or deletes the Draft Order when it was the last line.
+- Shopify reserves the copy until 30 minutes past the shopper's deadline. The cron runs every 5 minutes and deletes an expired Draft Order before Shopify would free the copy. A Draft Order whose checkout has started gets 10 extra minutes.
 
-The production storefront routes through Shopify's app proxy, rather than calling the Worker URL directly. The Worker verifies the proxy's Shopify signature with the existing `SHOPIFY_CLIENT_SECRET`, checks that the requested product has the configured `on-hold` tag, and creates the Draft Order reservation.
+`CHANGELOG.md` at the repo root explains why each of these rules exists.
 
-The theme app extension contains the storefront timer and checkout handoff. For the supplied uploaded theme, apply `../theme-patches/cart-drawer-hold.patch` to an unpublished theme duplicate before activating the **Cart hold service** app embed. The patch supplies stable cart-line attributes and sends an `on-hold:cart-drawer-rendered` event after the theme replaces the drawer HTML.
+## Record retention
 
-Run the D1 migration before enabling checkout handoff:
+Hold and event records are kept indefinitely. Thirty days after a hold ends (`released`, `expired`, `completed` or `failed`), the cron marks it with `archived_at`. Archiving deletes nothing. Active and in-progress holds are never archived.
 
-```text
-npx wrangler d1 migrations apply <production-database-name> --remote
+## Local checks
+
+```sh
+npm ci
+npm test
+npm run typecheck
+npm run dev   # GET /health returns { "ok": true }
 ```
 
-Each shopper session can hold one unit of each distinct eligible variant. The current cart checkout endpoint supports one active rare-item reservation at a time plus the shopper's ordinary cart lines; multiple held items must use their individual invoice checkouts until combined checkout support is added. This must be validated against the store's real discount, shipping, bundle, and subscription configuration before production launch.
+The local Worker has no Shopify secret, so it can check routing and guards but cannot create holds.
+
+## Migrations and deploys
+
+Apply D1 migrations before the Worker that needs them:
+
+```sh
+npx wrangler d1 migrations apply fusetronsound --remote
+```
+
+Deploy only by following [RELEASING.md](../RELEASING.md).
