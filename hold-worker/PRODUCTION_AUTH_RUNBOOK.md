@@ -1,65 +1,38 @@
 # Shopify Admin authentication runbook
 
-This runbook covers the Worker credential used for server-to-server calls to the Shopify Admin API. It applies to inventory reads and every Draft Order operation.
+The Worker calls the Shopify Admin API for eligibility checks and every Draft Order change. This runbook covers what to do when Shopify rejects its token.
 
-## What happened in the development demo
+## How the Worker gets a token
 
-On 2026-09-18, the demo returned this response from `GET /demo/inventory`:
+The Worker uses the client credentials grant. It posts `SHOPIFY_CLIENT_ID` and the `SHOPIFY_CLIENT_SECRET` secret to `https://<SHOPIFY_STORE_DOMAIN>/admin/oauth/access_token` and gets a short-lived token back. It keeps the token in memory, gets a new one a minute before it expires, and retries a call once with a fresh token after a 401. No token or refresh credential is stored anywhere.
 
-```json
-{
-  "error": "Unable to load demo inventory: Shopify returned HTTP 401"
-}
-```
+So a token that simply expires fixes itself. A lasting 401 means the client credentials themselves no longer work.
 
-The Worker was healthy. Shopify rejected its Admin API access token because that token had expired at `2026-09-18T03:18:51Z`. The associated refresh token was still valid until `2026-12-17T03:18:51Z`.
+## Symptoms
 
-The immediate cause was architectural: the Worker held one static `SHOPIFY_ADMIN_ACCESS_TOKEN` secret and had no token-refresh routine. A valid Worker deployment can therefore stop serving Shopify data when that token expires.
+- Adds fail and the storefront shows an error instead of a reservation.
+- Worker logs show `Shopify organization token request failed` or `Shopify returned HTTP 401`.
+- `GET /health` still returns `{ "ok": true }`, because it does not call Shopify.
 
-## Customer impact
+Existing Draft Orders keep their stock reserved until Shopify's own deadline. Do not change inventory by hand because the Worker reports an authentication error.
 
-- Inventory cannot be loaded, so the demo cannot safely offer a new hold.
-- Create, release, expiry, and checkout-completion operations that call Shopify can fail.
-- Existing Shopify Draft Order reservations continue to follow Shopify's own reservation rules; do not manually change inventory just because the Worker reports an authentication error.
+## Triage
 
-## Detection and triage
+1. Run `doctor.mjs` from the `verify-fusetron-hold` skill. It shows whether live holds or session locks are stuck.
+2. Read the Worker logs (`npx wrangler tail` in `hold-worker/`) and note the exact error.
+3. Check whether the app was uninstalled from the store, its scopes changed, or its client secret was rotated in the Shopify Dev Dashboard. Each of these breaks the grant until fixed.
 
-Alert on a non-zero count of Worker responses containing `Shopify returned HTTP 401`, and separately alert on elevated `5xx` responses from the Worker.
+## Recovery
 
-When the alert fires:
+- **Client secret rotated:** set the new one with `npx wrangler secret put SHOPIFY_CLIENT_SECRET` in `hold-worker/`. The next request gets a new token. No redeploy is needed.
+- **App uninstalled or scopes changed:** reinstall the app on the store, or approve the new scopes.
 
-1. Call the Worker health endpoint. A healthy response means this is likely an upstream credential problem rather than a Worker outage.
-2. Call the inventory endpoint and record the status and request ID. A `502` whose body contains `Shopify returned HTTP 401` identifies the Admin token failure.
-3. Check the stored token expiry metadata in the credential service. Never print tokens in logs, browser tools, tickets, or source control.
-4. Check whether the app was uninstalled, its scopes changed, or its credentials were rotated. Any of these can invalidate a token and require reauthorization rather than a refresh.
+Never print the secret or a token in logs, tickets, browser tools or Git.
 
-## Immediate recovery
+After recovery, add one `on-hold` record to an incognito cart on the storefront, confirm the reservation appears, then release it. Run `doctor.mjs` again to confirm no live holds are left.
 
-Use a secure operator environment to confirm the app's refresh credential is still valid. The current Worker keeps the client ID, client secret, and refresh credential as Cloudflare secrets and obtains an Admin API token at runtime; deploy the current Worker version after restoring those secrets. The legacy `SHOPIFY_ADMIN_ACCESS_TOKEN` secret can restore an older Worker during an incident, but is not the production credential strategy.
+## History
 
-If the refresh credential is expired, revoked, or the app was uninstalled, reinstall or reauthorize the app with the required scopes instead. Replace the affected production secrets only; never copy credentials from development.
+On 2026-09-18 the development demo returned `Shopify returned HTTP 401` from `GET /demo/inventory`. The Worker then held one static `SHOPIFY_ADMIN_ACCESS_TOKEN` secret with no way to renew it, and the token had expired. The Worker has since moved to the client credentials grant above, which renews tokens itself.
 
-After recovery:
-
-1. Confirm `GET /demo/inventory` returns `200` and the expected product counts.
-2. Create and release one test hold in the production-safe test product or staging store.
-3. Confirm no 401s appear in Worker logs for at least one scheduled monitoring interval.
-4. Record the incident time, cause, whether a refresh or reauthorization was needed, and the new expiry metadata—never credential values.
-
-## Production design requirement
-
-Do not operate production with a static access token alone. Add a server-side token manager before launch:
-
-- Keep the refresh credential and Shopify client secret in Cloudflare secrets or an equivalent secret manager, never in D1, browser storage, logs, or Git.
-- Keep only encrypted token metadata and the access-token expiry in a server-side store with restricted access.
-- Refresh shortly before expiry and, once only, retry an Admin API call that receives 401 after refreshing.
-- Use a per-shop lock so concurrent Worker requests do not refresh the same credential multiple times.
-- If refresh fails, stop creating new holds and return a clear, non-sensitive temporary-unavailable response. Preserve existing Shopify reservations for reconciliation.
-- Send an alert that includes the shop, operation category, HTTP status, and request ID, but excludes credentials and invoice URLs.
-- Test normal refresh, expired refresh credential, revoked app access, changed scopes, and two concurrent requests near expiry in a staging store.
-
-The current demo uses one shop. A multi-merchant production service must isolate credentials, token metadata, locks, and alerts by shop domain.
-
-## Ownership and review
-
-Assign an on-call owner for Shopify app authorization. Review token expiry and refresh failures weekly during launch, and rehearse this runbook before accepting customer reservations.
+The live Worker still has a `SHOPIFY_REFRESH_TOKEN` secret from an intermediate design. The current code does not read it.
