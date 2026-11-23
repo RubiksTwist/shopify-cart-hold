@@ -5,6 +5,7 @@ Each version is a Git tag on `main` and matches exactly one deployment of the ho
 ## Unreleased
 
 - `theme-patches/cart-drawer-hold.patch` is now the exact, `git apply`-able diff that was made to the store's theme (two files), replacing a hand-written description. Nothing is deployed by this change.
+- CI now runs the checks this file and `RELEASING.md` rely on: the hold Worker's tests and typecheck, and the storefront cart-hold tests. The Shopify template's workflows (template CI, CLA, JavaScript-branch conversion, issue triage) are removed, and Dependabot now watches `hold-worker/` and GitHub Actions instead of the template app. Nothing is deployed by this change.
 
 ## v1.1.0 — 2026-11-22
 
