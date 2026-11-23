@@ -2,9 +2,11 @@
 
 Each version is a Git tag on `main` and matches exactly one deployment of the hold Worker and the theme extension. See [RELEASING.md](RELEASING.md) for how a version is cut and deployed. This file replaces the Shopify app template's changelog. For the template's history, see the upstream template repository.
 
-## Unreleased
+## v1.2.0 — 2026-11-23
 
-Fixed in the hold Worker (needs D1 migration `0005_session_locks.sql`):
+Deployed: Worker `PENDING` (`fusetron-hold-test`). Theme extension unchanged: `fusetron-draft-holds-test-26`. Needs D1 migration `0005_session_locks.sql`, applied before the Worker.
+
+Fixed in the hold Worker:
 
 - **Records dropped from a shopper's reservation.** A shopper's holds share one Draft Order, and Shopify replaces all of its lines on every update. Two requests from one shopper at the same moment could overwrite each other: two Adds, an Add and a release, or an Add and checkout. A record could then stay "reserved" in the Worker while Shopify no longer reserved it, or stay reserved after its release. Two first Adds at once also made two Draft Orders, so checkout left one record out. These requests now take turns through a per-shopper lock. A request that can't get its turn within 4 seconds gets "Please try again in a moment."
 - **Reservation deleted mid-payment.** At the 10-minute deadline the Worker deleted the Draft Order even if the shopper had started paying. A Draft Order whose checkout has started is now kept for 10 more minutes. Shopify now reserves the copy until 30 minutes past the deadline instead of 20. The expiry cron now runs every 5 minutes instead of 15, so the Worker deletes the Draft Order before Shopify frees the copy even if two runs are skipped.
@@ -19,6 +21,8 @@ Known limits:
 - If an Add on a shared Draft Order times out and its rollback times out too, the draft can keep that record's line until the shopper's next change or the deadline.
 - If a timed-out release did reach Shopify and the shopper then pays the Draft Order, D1 records that pending hold as completed, although it wasn't in the order. Stock is unaffected. Only the record is wrong.
 - While Shopify is slow, the background pass that finishes a pending release can hold the shopper's lock for up to 6 seconds, so their next click may get "Please try again in a moment."
+
+Repository changes since v1.1.0 (nothing deployed by these):
 
 - `theme-patches/cart-drawer-hold.patch` is now the exact, `git apply`-able diff that was made to the store's theme (two files), replacing a hand-written description. Nothing is deployed by this change.
 - CI now runs the checks this file and `RELEASING.md` rely on: the hold Worker's tests and typecheck, and the storefront cart-hold tests. The Shopify template's workflows (template CI, CLA, JavaScript-branch conversion, issue triage) are removed, and Dependabot now watches `hold-worker/` and GitHub Actions instead of the template app. Nothing is deployed by this change.
