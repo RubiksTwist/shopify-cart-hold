@@ -1,4 +1,4 @@
-﻿{
+{
     "name":  "fusetron-hold-worker",
     "private":  true,
     "version":  "0.1.0",
@@ -10,7 +10,7 @@
                     "test":  "node --test test/*.test.ts"
                 },
     "devDependencies":  {
-                            "typescript":  "^5.9.3",
+                            "typescript":  "^7.0.2",
                             "wrangler":  "^4.0.0"
                         }
 }
