@@ -1,9 +1,9 @@
-﻿import { ARCHIVE_AFTER_DAYS, now } from "./domain.ts";
+﻿import { ARCHIVE_AFTER_DAYS, CHECKOUT_GRACE_MS, now } from "./domain.ts";
 import { sha256 } from "./http.ts";
 import type { Hold, ResolvableHoldStatus, WorkerEnv } from "./types.ts";
 
 const HOLD_COLUMNS =
-  "id, variant_id, draft_order_id, draft_order_name, invoice_url, status, created_at, expires_at, released_at, last_error";
+  "id, variant_id, session_hash, draft_order_id, draft_order_name, invoice_url, status, created_at, expires_at, released_at, last_error";
 
 export async function recordEvent(env: WorkerEnv, holdId: string, eventType: string, details?: string): Promise<void> {
   await env.DB.prepare(
@@ -93,13 +93,33 @@ export async function findActiveHoldsForSessionReset(env: WorkerEnv, sessionToke
   return holds.results;
 }
 
+// A Draft Order is in its checkout grace while one of its active holds started
+// checkout and that hold's deadline is less than CHECKOUT_GRACE_MS ago. Checkout is
+// recorded on the holds it covered, so a later Add on the same draft is kept with them.
+// `draft` is the SQL for the Draft Order id; the deadline cutoff is bound after it.
+const inCheckoutGrace = (draft: string) => `EXISTS (
+  SELECT 1 FROM holds AS checkout
+  WHERE checkout.draft_order_id = ${draft} AND checkout.status = 'active'
+    AND checkout.checkout_started_at IS NOT NULL AND checkout.expires_at > ?
+)`;
+const checkoutGraceAfter = (timestamp: string) => new Date(Date.parse(timestamp) - CHECKOUT_GRACE_MS).toISOString();
+
+// Holds past their deadline, except those on a Draft Order in its checkout grace.
 export async function findExpiredHolds(env: WorkerEnv, timestamp: string): Promise<Hold[]> {
   const expired = await env.DB.prepare(
-    `SELECT ${HOLD_COLUMNS} FROM holds WHERE status IN ('active', 'expired') AND released_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`,
+    `SELECT ${HOLD_COLUMNS} FROM holds WHERE status IN ('active', 'expired') AND released_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?
+     AND NOT ${inCheckoutGrace("holds.draft_order_id")}`,
   )
-    .bind(timestamp)
+    .bind(timestamp, checkoutGraceAfter(timestamp))
     .all<Hold>();
   return expired.results;
+}
+
+export async function draftInCheckoutGrace(env: WorkerEnv, draftOrderId: string, timestamp: string): Promise<boolean> {
+  const row = await env.DB.prepare(`SELECT ${inCheckoutGrace("?")} AS in_grace`)
+    .bind(draftOrderId, checkoutGraceAfter(timestamp))
+    .first<{ in_grace: number }>();
+  return row?.in_grace === 1;
 }
 
 export async function findStaleCreatingHolds(env: WorkerEnv, createdBefore: string): Promise<Hold[]> {
@@ -194,6 +214,18 @@ export async function markHoldResolved(
   return findHoldById(env, holdId);
 }
 
+export async function markHoldReleaseRequested(env: WorkerEnv, holdId: string, errorMessage: string): Promise<Hold | null> {
+  await env.DB.prepare("UPDATE holds SET status = 'release_requested', last_error = ? WHERE id = ? AND status = 'active'")
+    .bind(errorMessage, holdId)
+    .run();
+  return findHoldById(env, holdId);
+}
+
+export async function findReleaseRequestedHolds(env: WorkerEnv): Promise<Hold[]> {
+  const rows = await env.DB.prepare(`SELECT ${HOLD_COLUMNS} FROM holds WHERE status = 'release_requested' AND released_at IS NULL`).all<Hold>();
+  return rows.results;
+}
+
 export async function markHoldCompleted(env: WorkerEnv, holdId: string, completedAt: string): Promise<Hold | null> {
   await env.DB.prepare(
     "UPDATE holds SET status = 'completed', expires_at = ?, completed_at = ?, last_error = NULL WHERE id = ?",
@@ -207,6 +239,24 @@ export async function markHoldCheckoutStarted(env: WorkerEnv, holdId: string): P
   await env.DB.prepare("UPDATE holds SET checkout_started_at = ?, last_error = NULL WHERE id = ?")
     .bind(now(), holdId)
     .run();
+}
+
+// One statement, so D1 applies it atomically: true when this request now holds the
+// session's lock, either because nobody did or because the holder's lease ran out.
+export async function tryLockSession(env: WorkerEnv, sessionHash: string, token: string, leaseMs: number): Promise<boolean> {
+  const at = Date.now();
+  const result = await env.DB.prepare(
+    `INSERT INTO session_locks (session_hash, token, expires_at) VALUES (?, ?, ?)
+     ON CONFLICT(session_hash) DO UPDATE SET token = excluded.token, expires_at = excluded.expires_at
+     WHERE session_locks.expires_at <= ?`,
+  )
+    .bind(sessionHash, token, new Date(at + leaseMs).toISOString(), new Date(at).toISOString())
+    .run();
+  return result.meta.changes === 1;
+}
+
+export async function unlockSession(env: WorkerEnv, sessionHash: string, token: string): Promise<void> {
+  await env.DB.prepare("DELETE FROM session_locks WHERE session_hash = ? AND token = ?").bind(sessionHash, token).run();
 }
 
 export async function recordHoldError(env: WorkerEnv, holdId: string, message: string): Promise<void> {

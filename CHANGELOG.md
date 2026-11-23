@@ -4,6 +4,22 @@ Each version is a Git tag on `main` and matches exactly one deployment of the ho
 
 ## Unreleased
 
+Fixed in the hold Worker (needs D1 migration `0005_session_locks.sql`):
+
+- **Records dropped from a shopper's reservation.** A shopper's holds share one Draft Order, and Shopify replaces all of its lines on every update. Two requests from one shopper at the same moment could overwrite each other: two Adds, an Add and a release, or an Add and checkout. A record could then stay "reserved" in the Worker while Shopify no longer reserved it, or stay reserved after its release. Two first Adds at once also made two Draft Orders, so checkout left one record out. These requests now take turns through a per-shopper lock. A request that can't get its turn within 4 seconds gets "Please try again in a moment."
+- **Reservation deleted mid-payment.** At the 10-minute deadline the Worker deleted the Draft Order even if the shopper had started paying. A Draft Order whose checkout has started is now kept for 10 more minutes. Shopify now reserves the copy until 30 minutes past the deadline instead of 20. The expiry cron now runs every 5 minutes instead of 15, so the Worker deletes the Draft Order before Shopify frees the copy even if two runs are skipped.
+- Adding a record again while its own earlier hold is past the deadline (for example, during the checkout grace) now says "Your earlier reservation of this record is still being closed. Please try again in a few minutes." It no longer reports the old hold as active.
+- Every Shopify call now times out after 6 seconds, and checkout stops waiting for Shopify's invoice after 10 seconds. A request holding the lock therefore always finishes inside its 60-second lease.
+- A release whose Shopify call times out may still have happened in Shopify. Such a hold is now marked `release_requested` and stops counting as reserved: the storefront hides it and checkout leaves it out. The next expiry pass then finishes the release by rebuilding the Draft Order from D1.
+- The expiry pass no longer waits for a shopper whose lock is busy. It skips them and retries on the next pass, so a background pass that gets cut off can't leave that shopper locked out.
+
+Known limits:
+
+- Releasing one hold during the checkout grace through a direct API call deletes the whole Draft Order. The storefront hides holds past their deadline, so shoppers can't do this.
+- If an Add on a shared Draft Order times out and its rollback times out too, the draft can keep that record's line until the shopper's next change or the deadline.
+- If a timed-out release did reach Shopify and the shopper then pays the Draft Order, D1 records that pending hold as completed, although it wasn't in the order. Stock is unaffected. Only the record is wrong.
+- While Shopify is slow, the background pass that finishes a pending release can hold the shopper's lock for up to 6 seconds, so their next click may get "Please try again in a moment."
+
 - `theme-patches/cart-drawer-hold.patch` is now the exact, `git apply`-able diff that was made to the store's theme (two files), replacing a hand-written description. Nothing is deployed by this change.
 - CI now runs the checks this file and `RELEASING.md` rely on: the hold Worker's tests and typecheck, and the storefront cart-hold tests. The Shopify template's workflows (template CI, CLA, JavaScript-branch conversion, issue triage) are removed, and Dependabot now watches `hold-worker/` and GitHub Actions instead of the template app. Nothing is deployed by this change.
 - A fresh `npm ci` at the repo root works again. `prisma` and `@prisma/client` go from 6.16.3 to 6.19.3, which `@shopify/shopify-app-session-storage-prisma` 9 requires. This install provides the Shopify CLI used to deploy the theme extension, and CI now checks it. The Shopify template's community files (CODEOWNERS, contributing guide with its CLA, code of conduct, issue template) are removed, and the pull request template matches this repo.

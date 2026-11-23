@@ -4,8 +4,15 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import worker from "../src/index.ts";
-import { createHold } from "../src/holds.ts";
-import { activateHold } from "../src/store.ts";
+import {
+  CHECKOUT_GRACE_MS,
+  READY_POLL_BUDGET_MS,
+  SESSION_LOCK_LEASE_MS,
+  SHOPIFY_FETCH_TIMEOUT_MS,
+  SHOPIFY_RESERVE_GRACE_MS,
+} from "../src/domain.ts";
+import { createHold, prepareCheckout } from "../src/holds.ts";
+import { activateHold, findHoldById } from "../src/store.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dirname, "../migrations");
 
@@ -1242,7 +1249,7 @@ describe("hold lifecycle races", () => {
       .run("00000000-0000-0000-0000-0000000000c1", env.SHOPIFY_STORE_DOMAIN, "gid://shopify/ProductVariant/111", hash, "cut-off", createdAt);
   };
 
-  it("Shopify keeps the copy reserved 20 minutes past the shopper's 10-minute deadline", async () => {
+  it("Shopify keeps the copy reserved 30 minutes past the shopper's 10-minute deadline", async () => {
     const { db, sqlite } = createSqliteD1();
     const env = makeEnv(db);
     const { ctx, flush } = makeCtx();
@@ -1257,7 +1264,7 @@ describe("hold lifecycle races", () => {
     const shopperDeadline = Date.parse(hold.expiresAt);
     assert.ok(Math.abs(shopperDeadline - (Date.now() + 10 * 60_000)) < 5_000, "shopper sees a 10-minute hold");
     const sent = calls.find((call) => call.query?.includes("draftOrderCreate"))!.variables!.input as { reserveInventoryUntil: string };
-    assert.equal(Date.parse(sent.reserveInventoryUntil) - shopperDeadline, 20 * 60_000);
+    assert.equal(Date.parse(sent.reserveInventoryUntil) - shopperDeadline, 30 * 60_000);
     assert.equal(sqlite.prepare("SELECT expires_at FROM holds").get()?.expires_at, hold.expiresAt);
     await flush();
     sqlite.close();
@@ -1649,5 +1656,393 @@ describe("hold lifecycle races", () => {
     );
     assert.deepEqual(statuses, { "cut-off": "failed", "in-flight": "creating" });
     sqlite.close();
+  });
+});
+
+describe("shared Draft Order writes and checkout expiry", () => {
+  const sessionHashOf = async (session: string) => {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(session)));
+    return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+  };
+  const variantGid = (id: string) => `gid://shopify/ProductVariant/${id}`;
+  const add = (variant: string, key: string) =>
+    new Request("https://worker.example/holds", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": key },
+      body: JSON.stringify({ variantId: variant, quantity: 1, sessionToken: "shopper" }),
+    });
+  const insertActive = async (
+    sqlite: DatabaseSync,
+    id: string,
+    variant: string,
+    draft: string,
+    expiresAt: string,
+    checkoutStartedAt: string | null = null,
+  ) => {
+    sqlite.prepare("INSERT INTO holds (id, shop_domain, variant_id, draft_order_id, draft_order_name, invoice_url, session_hash, idempotency_key, status, created_at, expires_at, checkout_started_at) VALUES (?, 'fusetronsound-test.myshopify.com', ?, ?, '#D1', 'https://example/invoice', ?, ?, 'active', ?, ?, ?)")
+      .run(id, variantGid(variant), draft, await sessionHashOf("shopper"), `key-${id}`, new Date(Date.now() - 5000).toISOString(), expiresAt, checkoutStartedAt);
+  };
+
+  // A Shopify stand-in that keeps each Draft Order's lines. draftOrderUpdate replaces
+  // them, as Shopify does, and every call takes a few milliseconds.
+  const fakeShopify = (drafts: Map<string, string[]>) => {
+    let created = 0;
+    const calls = installShopifyFetchMock((query, variables) => {
+      if (query.includes("productVariant")) {
+        return {
+          data: {
+            productVariant: {
+              id: String(variables.id),
+              availableForSale: true,
+              product: { tags: ["on-hold"], status: "ACTIVE", tracksInventory: true },
+              inventoryItem: { inventoryLevels: { nodes: [{ quantities: [{ name: "available", quantity: 1 }] }] } },
+            },
+          },
+        };
+      }
+      const input = variables.input as { lineItems?: Array<{ variantId: string }>; id?: string };
+      if (query.includes("draftOrderCreate")) {
+        created += 1;
+        const id = `gid://shopify/DraftOrder/${9000 + created}`;
+        drafts.set(id, input.lineItems!.map((line) => line.variantId));
+        return { data: { draftOrderCreate: { draftOrder: { id, name: `#D${9000 + created}`, invoiceUrl: `https://example/invoices/${created}`, status: "OPEN", ready: true }, userErrors: [] } } };
+      }
+      if (query.includes("draftOrderUpdate")) {
+        const id = String(variables.id);
+        if (!drafts.has(id)) return { data: { draftOrderUpdate: { draftOrder: null, userErrors: [{ message: "Draft order not found" }] } } };
+        drafts.set(id, input.lineItems!.map((line) => line.variantId));
+        return { data: { draftOrderUpdate: { draftOrder: { id, invoiceUrl: "https://example/invoice", status: "OPEN", ready: true }, userErrors: [] } } };
+      }
+      if (query.includes("draftOrderDelete")) {
+        drafts.delete(input.id!);
+        return { data: { draftOrderDelete: { deletedId: input.id, userErrors: [] } } };
+      }
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const instant = globalThis.fetch;
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return instant(...args);
+    }) as typeof fetch;
+    return calls;
+  };
+
+  it("two records added at once by one shopper both stay reserved on their shared Draft Order", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const draft = "gid://shopify/DraftOrder/5001";
+    const drafts = new Map([[draft, [variantGid("201")]]]);
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000e1", "201", draft, new Date(Date.now() + 8 * 60_000).toISOString());
+    fakeShopify(drafts);
+    const a = makeCtx();
+    const b = makeCtx();
+    const responses = await Promise.all([
+      worker.fetch(add("111", "pair-1"), env as any, a.ctx),
+      worker.fetch(add("112", "pair-2"), env as any, b.ctx),
+    ]);
+    await Promise.all([a.flush(), b.flush()]);
+    assert.deepEqual(responses.map((response) => response.status), [201, 201]);
+    assert.deepEqual([...drafts.get(draft)!].sort(), [variantGid("111"), variantGid("112"), variantGid("201")]);
+    sqlite.close();
+  });
+
+  it("a shopper's first two Adds at once share one Draft Order", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const drafts = new Map<string, string[]>();
+    fakeShopify(drafts);
+    const a = makeCtx();
+    const b = makeCtx();
+    const responses = await Promise.all([
+      worker.fetch(add("111", "first-1"), env as any, a.ctx),
+      worker.fetch(add("112", "first-2"), env as any, b.ctx),
+    ]);
+    await Promise.all([a.flush(), b.flush()]);
+    assert.deepEqual(responses.map((response) => response.status), [201, 201]);
+    assert.equal(drafts.size, 1);
+    assert.deepEqual([...drafts.values()][0].sort(), [variantGid("111"), variantGid("112")]);
+    const draftIds = sqlite.prepare("SELECT DISTINCT draft_order_id FROM holds WHERE status = 'active'").all();
+    assert.equal(draftIds.length, 1);
+    sqlite.close();
+  });
+
+  it("releasing one record while adding another leaves exactly the held records on the Draft Order", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const draft = "gid://shopify/DraftOrder/5002";
+    const drafts = new Map([[draft, [variantGid("201"), variantGid("202")]]]);
+    const later = new Date(Date.now() + 8 * 60_000).toISOString();
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000e2", "201", draft, later);
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000e3", "202", draft, later);
+    fakeShopify(drafts);
+    // The release reaches Shopify first, but Shopify is slow to apply it, so the Add runs in between.
+    const shopify = globalThis.fetch;
+    let updates = 0;
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      if (String(args[1]?.body ?? "").includes("draftOrderUpdate") && ++updates === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return shopify(...args);
+    }) as typeof fetch;
+    const a = makeCtx();
+    const b = makeCtx();
+    const [released, added] = await Promise.all([
+      worker.fetch(new Request("https://worker.example/holds/00000000-0000-0000-0000-0000000000e2/release", {
+        method: "POST",
+        headers: { "x-hold-session": "shopper" },
+      }), env as any, a.ctx),
+      worker.fetch(add("111", "during-release"), env as any, b.ctx),
+    ]);
+    await Promise.all([a.flush(), b.flush()]);
+    assert.equal(released.status, 200);
+    assert.equal(added.status, 201);
+    assert.deepEqual([...drafts.get(draft)!].sort(), [variantGid("111"), variantGid("202")]);
+    sqlite.close();
+  });
+
+  it("while another request is updating the shopper's Draft Order, Add, release and checkout wait, then ask to retry", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const draft = "gid://shopify/DraftOrder/5003";
+    const drafts = new Map([[draft, [variantGid("201")]]]);
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000e4", "201", draft, new Date(Date.now() + 8 * 60_000).toISOString());
+    // A request that is still running holds the shopper's lock.
+    sqlite.prepare("INSERT INTO session_locks (session_hash, token, expires_at) VALUES (?, 'other-request', ?)")
+      .run(await sessionHashOf("shopper"), new Date(Date.now() + 60_000).toISOString());
+    const calls = fakeShopify(drafts);
+    const hold = "https://worker.example/holds/00000000-0000-0000-0000-0000000000e4";
+    const started = Date.now();
+    const responses = await Promise.all([
+      worker.fetch(add("111", "busy-add"), env as any, makeCtx().ctx),
+      worker.fetch(new Request(`${hold}/release`, { method: "POST", headers: { "x-hold-session": "shopper" } }), env as any, makeCtx().ctx),
+      worker.fetch(new Request(`${hold}/checkout`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-hold-session": "shopper" },
+        body: JSON.stringify({ cartItems: [] }),
+      }), env as any, makeCtx().ctx),
+    ]);
+    assert.deepEqual(responses.map((response) => response.status), [423, 423, 423]);
+    for (const response of responses) assert.match((await response.json()).error, /try again|Checkout again/);
+    assert.ok(Date.now() - started >= 3_000, "each request waited for the lock before giving up");
+    assert.equal(calls.filter((call) => /draftOrder(Create|Update|Delete)/.test(call.query ?? "")).length, 0);
+    assert.deepEqual(drafts.get(draft), [variantGid("201")]);
+    assert.equal(sqlite.prepare("SELECT status FROM holds WHERE idempotency_key = 'busy-add'").get()?.status, "failed");
+    assert.equal(sqlite.prepare("SELECT status FROM holds WHERE id = '00000000-0000-0000-0000-0000000000e4'").get()?.status, "active");
+    sqlite.close();
+  });
+
+  it("a lock left by a request that was cut off is taken over once its lease runs out", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    sqlite.prepare("INSERT INTO session_locks (session_hash, token, expires_at) VALUES (?, 'cut-off', ?)")
+      .run(await sessionHashOf("shopper"), new Date(Date.now() - 1000).toISOString());
+    const drafts = new Map<string, string[]>();
+    fakeShopify(drafts);
+    const response = await worker.fetch(add("111", "after-cut-off"), env as any, makeCtx().ctx);
+    assert.equal(response.status, 201);
+    assert.equal(drafts.size, 1);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM session_locks").get()?.n, 0);
+    sqlite.close();
+  });
+
+  it("a Draft Order whose checkout has started is kept past the shopper's deadline, then deleted after the checkout grace", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const inCheckout = "gid://shopify/DraftOrder/5004";
+    const noCheckout = "gid://shopify/DraftOrder/5005";
+    const drafts = new Map([
+      [inCheckout, [variantGid("201"), variantGid("202")]],
+      [noCheckout, [variantGid("203")]],
+    ]);
+    const justExpired = new Date(Date.now() - 60_000).toISOString();
+    // Checkout started on the shared draft before the shopper's second Add, so only one of its holds records it.
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000e5", "201", inCheckout, justExpired, new Date(Date.now() - 2 * 60_000).toISOString());
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000e6", "202", inCheckout, justExpired);
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000e7", "203", noCheckout, justExpired);
+    fakeShopify(drafts);
+    const first = makeCtx();
+    await worker.scheduled({} as ScheduledController, env as any, first.ctx);
+    await first.flush();
+    assert.deepEqual([...drafts.keys()], [inCheckout], "only the draft without a checkout is deleted at the deadline");
+    const statusOf = (id: string) => sqlite.prepare("SELECT status FROM holds WHERE id = ?").get(id)?.status;
+    assert.equal(statusOf("00000000-0000-0000-0000-0000000000e5"), "active");
+    assert.equal(statusOf("00000000-0000-0000-0000-0000000000e6"), "active");
+    assert.equal(statusOf("00000000-0000-0000-0000-0000000000e7"), "expired");
+
+    const pastGrace = new Date(Date.now() - CHECKOUT_GRACE_MS - 60_000).toISOString();
+    sqlite.prepare("UPDATE holds SET expires_at = ? WHERE draft_order_id = ?").run(pastGrace, inCheckout);
+    const second = makeCtx();
+    await worker.scheduled({} as ScheduledController, env as any, second.ctx);
+    await second.flush();
+    assert.equal(drafts.size, 0);
+    assert.equal(statusOf("00000000-0000-0000-0000-0000000000e5"), "expired");
+    assert.equal(statusOf("00000000-0000-0000-0000-0000000000e6"), "expired");
+    sqlite.close();
+  });
+
+  it("a checkout that finishes while the expiry pass waits for the lock keeps its Draft Order", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const draft = "gid://shopify/DraftOrder/5006";
+    const drafts = new Map([[draft, [variantGid("201")]]]);
+    const id = "00000000-0000-0000-0000-0000000000e8";
+    await insertActive(sqlite, id, "201", draft, new Date(Date.now() - 1000).toISOString());
+    // Checkout is still running and holds the lock when the deadline passes.
+    sqlite.prepare("INSERT INTO session_locks (session_hash, token, expires_at) VALUES (?, 'checkout', ?)")
+      .run(await sessionHashOf("shopper"), new Date(Date.now() + 800).toISOString());
+    fakeShopify(drafts);
+    const { ctx, flush } = makeCtx();
+    await worker.scheduled({} as ScheduledController, env as any, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    sqlite.prepare("UPDATE holds SET checkout_started_at = ? WHERE id = ?").run(new Date().toISOString(), id);
+    await flush();
+    assert.deepEqual(drafts.get(draft), [variantGid("201")]);
+    assert.equal(sqlite.prepare("SELECT status FROM holds WHERE id = ?").get(id)?.status, "active");
+    sqlite.close();
+  });
+
+  it("adding the same record again while its old hold is past the deadline asks the shopper to wait", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const draft = "gid://shopify/DraftOrder/5007";
+    const drafts = new Map([[draft, [variantGid("201")]]]);
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000e9", "201", draft, new Date(Date.now() - 60_000).toISOString(), new Date(Date.now() - 2 * 60_000).toISOString());
+    const calls = fakeShopify(drafts);
+    const { ctx, flush } = makeCtx();
+    const response = await worker.fetch(add("201", "again-in-grace"), env as any, ctx);
+    await flush();
+    const body = await response.json();
+    assert.equal(response.status, 423);
+    assert.equal(body.alreadyHeld, undefined);
+    assert.equal(body.hold, undefined);
+    assert.match(body.error, /still being closed/);
+    assert.equal(calls.filter((call) => /draftOrder(Create|Update|Delete)/.test(call.query ?? "")).length, 0);
+    sqlite.close();
+  });
+
+  it("a release whose Shopify call times out stops counting as held, and the expiry pass finishes it from D1", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const id = "00000000-0000-0000-0000-0000000000ea";
+    const draft = "gid://shopify/DraftOrder/5008";
+    const later = new Date(Date.now() + 8 * 60_000).toISOString();
+    await insertActive(sqlite, id, "201", draft, later);
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000eb", "202", draft, later);
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/admin/oauth/access_token")) {
+        return new Response(JSON.stringify({ access_token: "shpat_test_token", expires_in: 86400 }), { status: 200 });
+      }
+      // Shopify hangs: only the request's own timeout ends the call.
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+    }) as typeof fetch;
+    const started = Date.now();
+    const response = await worker.fetch(new Request(`https://worker.example/holds/${id}/release`, {
+      method: "POST",
+      headers: { "x-hold-session": "shopper" },
+    }), env as any, makeCtx().ctx);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).hold.status, "release_requested");
+    assert.ok(Date.now() - started < SESSION_LOCK_LEASE_MS, "the request ended well inside its lease");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM session_locks").get()?.n, 0);
+    assert.equal(sqlite.prepare("SELECT status FROM holds WHERE id = ?").get(id)?.status, "release_requested");
+
+    // Shopify answers again (it never applied the change). The shopper's next request
+    // lists the hold as not active, and its expiry pass rebuilds the draft from D1.
+    const drafts = new Map([[draft, [variantGid("201"), variantGid("202")]]]);
+    fakeShopify(drafts);
+    const pass = makeCtx();
+    const current = await worker.fetch(new Request("https://worker.example/holds/current", { headers: { "x-hold-session": "shopper" } }), env as any, pass.ctx);
+    const listed = (await current.json()).holds as Array<{ id: string; status: string }>;
+    assert.deepEqual(listed.filter((hold) => hold.status === "active").map((hold) => hold.id), ["00000000-0000-0000-0000-0000000000eb"]);
+    await pass.flush();
+    assert.deepEqual(drafts.get(draft), [variantGid("202")]);
+    assert.equal(sqlite.prepare("SELECT status FROM holds WHERE id = ?").get(id)?.status, "released");
+    sqlite.close();
+  });
+
+  it("a checkout after a timed-out release settles it, so the expiry pass doesn't strip the invoice's cart items", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const draft = "gid://shopify/DraftOrder/5011";
+    const later = new Date(Date.now() + 8 * 60_000).toISOString();
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000ee", "201", draft, later);
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000ef", "202", draft, later);
+    sqlite.prepare("UPDATE holds SET status = 'release_requested' WHERE id = '00000000-0000-0000-0000-0000000000ef'").run();
+    const drafts = new Map([[draft, [variantGid("201"), variantGid("202")]]]);
+    fakeShopify(drafts);
+    // Called directly, so no background pass finishes the pending release before checkout writes.
+    const checkout = await prepareCheckout(new Request("https://worker.example/holds/00000000-0000-0000-0000-0000000000ee/checkout", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cartItems: [{ variantId: "999", quantity: 1 }] }),
+    }), (await findHoldById(env as any, "00000000-0000-0000-0000-0000000000ee"))!, env as any);
+    assert.equal(checkout.status, 200);
+    assert.deepEqual([...drafts.get(draft)!].sort(), [variantGid("201"), variantGid("999")]);
+    const pass = makeCtx();
+    await worker.scheduled({} as ScheduledController, env as any, pass.ctx);
+    await pass.flush();
+    assert.deepEqual([...drafts.get(draft)!].sort(), [variantGid("201"), variantGid("999")]);
+    assert.equal(sqlite.prepare("SELECT status FROM holds WHERE id = '00000000-0000-0000-0000-0000000000ef'").get()?.status, "released");
+    sqlite.close();
+  });
+
+  it("adding a record again while its release is pending asks the shopper to wait", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000ec", "201", "gid://shopify/DraftOrder/5009", new Date(Date.now() + 8 * 60_000).toISOString());
+    sqlite.prepare("UPDATE holds SET status = 'release_requested' WHERE id = '00000000-0000-0000-0000-0000000000ec'").run();
+    // The pending release can't reach Shopify yet, so this test only sees the Add's answer.
+    sqlite.prepare("INSERT INTO session_locks (session_hash, token, expires_at) VALUES (?, 'busy', ?)")
+      .run(await sessionHashOf("shopper"), new Date(Date.now() + 60_000).toISOString());
+    const calls = fakeShopify(new Map());
+    const { ctx, flush } = makeCtx();
+    const response = await worker.fetch(add("201", "again-while-pending"), env as any, ctx);
+    await flush();
+    const body = await response.json();
+    assert.equal(response.status, 423);
+    assert.equal(body.alreadyHeld, undefined);
+    assert.match(body.error, /still being closed/);
+    assert.equal(calls.filter((call) => /draftOrder(Create|Update|Delete)/.test(call.query ?? "")).length, 0);
+    sqlite.close();
+  });
+
+  it("the expiry pass skips a shopper whose lock is busy instead of waiting, and leaves the hold for the next pass", async () => {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db);
+    const draft = "gid://shopify/DraftOrder/5010";
+    const drafts = new Map([[draft, [variantGid("201")]]]);
+    await insertActive(sqlite, "00000000-0000-0000-0000-0000000000ed", "201", draft, new Date(Date.now() - 60_000).toISOString());
+    sqlite.prepare("INSERT INTO session_locks (session_hash, token, expires_at) VALUES (?, 'busy', ?)")
+      .run(await sessionHashOf("shopper"), new Date(Date.now() + 60_000).toISOString());
+    fakeShopify(drafts);
+    const { ctx, flush } = makeCtx();
+    const started = Date.now();
+    await worker.scheduled({} as ScheduledController, env as any, ctx);
+    await flush();
+    assert.ok(Date.now() - started < 1_000, "the pass did not wait for the lock");
+    assert.deepEqual(drafts.get(draft), [variantGid("201")]);
+    assert.equal(sqlite.prepare("SELECT status FROM holds WHERE id = '00000000-0000-0000-0000-0000000000ed'").get()?.status, "active");
+    sqlite.close();
+  });
+
+  it("the Worker deletes a checkout-grace Draft Order before Shopify frees the copy, even if two cron runs are skipped", () => {
+    const wrangler = fs.readFileSync(path.resolve(import.meta.dirname, "../wrangler.jsonc"), "utf8");
+    assert.match(wrangler, /"crons": \["\*\/5 \* \* \* \*"\]/);
+    const cronIntervalMs = 5 * 60_000;
+    assert.ok(CHECKOUT_GRACE_MS + 3 * cronIntervalMs < SHOPIFY_RESERVE_GRACE_MS);
+    assert.equal(CHECKOUT_GRACE_MS, 10 * 60_000);
+  });
+
+  it("a request holding the lock finishes inside its lease even when every Shopify call is slow", () => {
+    // One Draft Order write at worst: token refresh, the call, and one 401 retry of both.
+    const write = 4 * SHOPIFY_FETCH_TIMEOUT_MS;
+    // Checkout: a write, then readiness polling until its budget ends, plus one last call.
+    const checkout = write + READY_POLL_BUDGET_MS + SHOPIFY_FETCH_TIMEOUT_MS;
+    // A failed Add on a shared draft: its write, then the rollback write.
+    const failedAdd = 2 * write;
+    for (const [name, worst] of Object.entries({ checkout, failedAdd })) {
+      assert.ok(worst < SESSION_LOCK_LEASE_MS, `${name}: ${worst} ms must be under the ${SESSION_LOCK_LEASE_MS} ms lease`);
+    }
   });
 });

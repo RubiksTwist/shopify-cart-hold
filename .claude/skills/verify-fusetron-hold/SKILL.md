@@ -40,6 +40,7 @@ S=.claude/skills/verify-fusetron-hold/scripts
 | `node $S/local-worker.mjs start\|status\|stop [--port 8791]` | Local Worker with its own migrated D1 | temp dir only |
 | `node $S/drive.mjs <journey> [--headed]` | Runs a journey and writes evidence | see feature map |
 | `node $S/race.mjs --live-hold`, `node $S/label-after-release.mjs --live-hold`, `node $S/cutoff-recovery.mjs --live-hold` | Last-copy contention and recovery (see `features/last-copy-contention.md`) | each holds the last JLIAT copy briefly and releases it |
+| `node $S/pair.mjs --live-hold`, `node $S/checkout-grace.mjs --live-hold` | Shared Draft Order and checkout grace (see `features/shared-draft-and-checkout-grace.md`) | each holds JLIAT (and GATE) for seconds to a minute and releases them |
 | `node $S/drive.mjs release --run <run dir>` | Releases a hold that a crashed run left active, using that run's `hold.json` | releases one hold |
 
 `doctor` and the hold journeys shell out to the repo's pinned Wrangler (`hold-worker/node_modules`) to read remote D1. That needs `npx wrangler login` in `hold-worker/` (account `84eda9ec…`). Pass `--no-wrangler` to skip the D1 checks. You then lose side-effect evidence, so say so in your report.

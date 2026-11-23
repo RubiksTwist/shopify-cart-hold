@@ -8,7 +8,7 @@
   VariantEligibilityNode,
   WorkerEnv,
 } from "./types.ts";
-import { shopifyReserveUntil } from "./domain.ts";
+import { SHOPIFY_FETCH_TIMEOUT_MS, shopifyReserveUntil } from "./domain.ts";
 
 let cachedShopifyAccessToken: ShopifyAccessToken | undefined;
 let refreshingShopifyAccessToken: Promise<ShopifyAccessToken> | undefined;
@@ -17,6 +17,7 @@ async function requestOrganizationAccessToken(env: WorkerEnv): Promise<ShopifyAc
   const response = await fetch(`https://${env.SHOPIFY_STORE_DOMAIN}/admin/oauth/access_token`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
+    signal: AbortSignal.timeout(SHOPIFY_FETCH_TIMEOUT_MS),
     body: new URLSearchParams({
       grant_type: "client_credentials",
       client_id: env.SHOPIFY_CLIENT_ID,
@@ -66,6 +67,7 @@ async function sendShopifyGraphql(env: WorkerEnv, query: string, variables: Reco
       "content-type": "application/json",
       "x-shopify-access-token": accessToken,
     },
+    signal: AbortSignal.timeout(SHOPIFY_FETCH_TIMEOUT_MS),
     body: JSON.stringify({ query, variables }),
   });
 }

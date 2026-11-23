@@ -192,6 +192,8 @@ The first checkout navigation returned `This invoice is not available yet, pleas
 | F14 | Repeated idempotency key | Same operation once; key cannot disclose another session's hold | Same-session covered; cross-session collision pending |
 | F15 | Background rendering | No self-triggered request loop or duplicated timers | Pending |
 | F16 | Mobile / desktop / keyboard / screen reader | Drawer, remove, timer and errors usable | Pending |
+| F17 | One shopper adds two different records at the same instant | Both held on one Draft Order and both reserved in Shopify | Failed live on `fe7fcbd3` (two Draft Orders, `#D87` and `#D88`); fix pending deploy |
+| F18 | Shopper starts checkout, then the 10-minute deadline passes | Draft Order kept for the 10-minute checkout grace, then deleted | Failed live on `fe7fcbd3` (`#D89` deleted 2 s after the deadline); fix pending deploy |
 
 ## Repeatable checks
 
