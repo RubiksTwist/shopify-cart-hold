@@ -2,6 +2,10 @@
 
 Each version is a Git tag on `main` and matches exactly one deployment of the hold Worker and the theme extension. See [RELEASING.md](RELEASING.md) for how a version is cut and deployed. This file replaces the Shopify app template's changelog. For the template's history, see the upstream template repository.
 
+## Unreleased
+
+- `theme-patches/cart-drawer-hold.patch` is now the exact, `git apply`-able diff that was made to the store's theme (two files), replacing a hand-written description. Nothing is deployed by this change.
+
 ## v1.1.0 — 2026-11-22
 
 Deployed: Worker `fe7fcbd3-31f5-4bbe-983c-d247cd37ce62` (`fusetron-hold-test`), theme extension `fusetron-draft-holds-test-26`.

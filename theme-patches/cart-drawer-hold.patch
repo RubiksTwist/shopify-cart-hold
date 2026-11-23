@@ -1,6 +1,26 @@
---- snippets/cart-drawer.liquid
-+++ snippets/cart-drawer.liquid
-@@
+diff --git a/assets/cart-drawer.js b/assets/cart-drawer.js
+index 048e432..2008548 100644
+--- a/assets/cart-drawer.js
++++ b/assets/cart-drawer.js
+@@ -79,6 +79,10 @@ class CartDrawer extends HTMLElement {
+       sectionElement.innerHTML = this.getSectionInnerHTML(parsedState.sections[section.id], section.selector);
+     });
+ 
++    document.dispatchEvent(new CustomEvent('on-hold:cart-drawer-rendered', {
++      detail: { productId: parsedState.id }
++    }));
++
+     setTimeout(() => {
+       this.querySelector('#CartDrawer-Overlay').addEventListener('click', this.close.bind(this));
+       this.open();
+diff --git a/snippets/cart-drawer.liquid b/snippets/cart-drawer.liquid
+index c1edd78..a567dbe 100644
+--- a/snippets/cart-drawer.liquid
++++ b/snippets/cart-drawer.liquid
+@@ -114,7 +114,13 @@
+ 
+                   <tbody role="rowgroup">
+                     {%- for item in cart.items -%}
 -                      <tr id="CartDrawer-Item-{{ item.index | plus: 1 }}" class="cart-item" role="row">
 +                      <tr
 +                        id="CartDrawer-Item-{{ item.index | plus: 1 }}"
@@ -9,10 +29,12 @@
 +                        data-variant-id="{{ item.variant.id }}"
 +                        role="row"
 +                      >
-@@
-                           <ul
-                             class="discounts list-unstyled"
-@@
+                         <td class="cart-item__media" role="cell" headers="CartDrawer-ColumnProductImage">
+                           {% if item.image %}
+                             {% comment %} Leave empty space due to a:empty CSS display: none rule {% endcomment %}
+@@ -216,6 +222,12 @@
+                               </li>
+                             {%- endfor -%}
                            </ul>
 +
 +                          <div
@@ -21,17 +43,5 @@
 +                            data-variant-id="{{ item.variant.id }}"
 +                          ></div>
                          </td>
---- assets/cart-drawer.js
-+++ assets/cart-drawer.js
-@@
-     this.getSectionsToRender().forEach((section => {
-       const sectionElement = section.selector ? document.querySelector(section.selector) : document.getElementById(section.id);
-       sectionElement.innerHTML =
-           this.getSectionInnerHTML(parsedState.sections[section.id], section.selector);
-     }));
-+
-+    document.dispatchEvent(new CustomEvent('on-hold:cart-drawer-rendered', {
-+      detail: { productId: parsedState.id }
-+    }));
  
-     setTimeout(() => {
+                         <td class="cart-item__totals right" role="cell" headers="CartDrawer-ColumnTotal">
