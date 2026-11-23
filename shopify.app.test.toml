@@ -1,0 +1,34 @@
+# Configuration for the Fusetronsound Test development store only.
+client_id = "4cf9b00c5705cd393eeca61cc25f7502"
+name = "Fusetron Draft Holds - Test"
+application_url = "https://fusetron-hold-test.orders-84e.workers.dev"
+embedded = true
+
+[access_scopes]
+scopes = "read_draft_orders,read_inventory,read_products,write_app_proxy,write_draft_orders"
+
+[app_proxy]
+url = "https://fusetron-hold-test.orders-84e.workers.dev/apps/hold-reservation"
+prefix = "apps"
+subpath = "hold-reservation"
+
+[webhooks]
+api_version = "2026-07"
+
+  [[webhooks.subscriptions]]
+  uri = "https://fusetron-hold-test.orders-84e.workers.dev/webhooks/app/uninstalled"
+  topics = [ "app/uninstalled" ]
+
+  [[webhooks.subscriptions]]
+  uri = "https://fusetron-hold-test.orders-84e.workers.dev/webhooks/draft-orders/update"
+  topics = [ "draft_orders/update" ]
+
+  [[webhooks.subscriptions]]
+  uri = "https://fusetron-hold-test.orders-84e.workers.dev/webhooks/draft-orders/delete"
+  topics = [ "draft_orders/delete" ]
+
+[auth]
+redirect_urls = [ "https://fusetron-hold-test.orders-84e.workers.dev/api/auth" ]
+
+[build]
+automatically_update_urls_on_dev = false

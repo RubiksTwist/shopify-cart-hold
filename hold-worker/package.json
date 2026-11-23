@@ -1,15 +1,16 @@
-{
-  "name": "fusetron-hold-worker",
-  "private": true,
-  "version": "0.1.0",
-  "type": "module",
-  "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "typecheck": "wrangler types && tsc --noEmit"
-  },
-  "devDependencies": {
-    "typescript": "^5.9.3",
-    "wrangler": "^4.0.0"
-  }
+﻿{
+    "name":  "fusetron-hold-worker",
+    "private":  true,
+    "version":  "0.1.0",
+    "type":  "module",
+    "scripts":  {
+                    "dev":  "wrangler dev",
+                    "deploy":  "wrangler deploy",
+                    "typecheck":  "wrangler types \u0026\u0026 tsc --noEmit",
+                    "test":  "node --test test/*.test.ts"
+                },
+    "devDependencies":  {
+                            "typescript":  "^5.9.3",
+                            "wrangler":  "^4.0.0"
+                        }
 }

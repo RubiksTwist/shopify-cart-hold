@@ -1,0 +1,30 @@
+{
+  "toolIcon": {
+    "_tag": "website",
+    "pageUrl": "https://www.fusetronsound.com/products/instant-instant"
+  },
+  "value": {
+    "cart": {
+      "items": [
+        {
+          "id": 51235592077531,
+          "quantity": 1,
+          "title": "INSTANT - Instant - LP"
+        }
+      ],
+      "total": 3400
+    },
+    "hold": {
+      "holds": [
+        {
+          "draftOrderName": "#D17",
+          "expiresAt": "2026-11-22T06:56:44Z",
+          "id": "18322a26-2017-468f-bf19-2934fa26980f",
+          "invoiceUrl": "https://www.fusetronsound.com/22952925/invoices/8bcb0fee7c8f66430c89032becabb261",
+          "status": "active",
+          "variantId": "gid://shopify/ProductVariant/45065195421915"
+        }
+      ]
+    }
+  }
+}

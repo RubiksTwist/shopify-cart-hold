@@ -34,3 +34,7 @@ database.sqlite
 /hold-worker/worker-tail-err.log
 /hold-worker/worker-tail-out.log
 /hold-worker/worker-configuration.d.ts
+
+# Local Wrangler state and live verification evidence (traces are large; summaries hold test session tokens)
+/hold-worker/.wrangler/
+/verification/runs/
