@@ -6,10 +6,6 @@
 
   const basePath = root.dataset.proxyPath.replace(/\/$/, '');
   const eligibleTag = (root.dataset.eligibleTag || 'on-hold').trim().toLocaleLowerCase();
-  const productTags = (root.dataset.productTags || '')
-    .split(',')
-    .map((tag) => tag.trim().toLocaleLowerCase())
-    .filter(Boolean);
   const sessionKey = 'on-hold:session';
   const metadataKey = 'on-hold:metadata';
   const pendingCheckoutKey = 'on-hold:pending-checkout';
@@ -22,7 +18,10 @@
   // Read the current product's tags from Liquid so the submit handler can make
   // its decision synchronously. Regular products must never have their native
   // Shopify cart submission intercepted.
-  let productEligibility = productTags.includes(eligibleTag);
+  let productEligibility = false;
+  try {
+    productEligibility = cartContract.productIsEligible(JSON.parse(root.dataset.productTags || '[]'), eligibleTag);
+  } catch {}
   let cartItemsByKey = new Map();
   if (productEligibility && window.location.pathname.includes('/products/')) {
     document.body.classList.add('on-hold-eligible-product');
@@ -99,14 +98,15 @@
   }
 
   function markSoldOut(submitter) {
+    const labelProperty = submitter instanceof HTMLInputElement ? 'value' : 'textContent';
     if (!submitter.dataset.onHoldOriginalLabel) {
-      submitter.dataset.onHoldOriginalLabel = submitter.textContent.trim();
+      submitter.dataset.onHoldOriginalLabel = submitter[labelProperty].trim();
     }
     submitter.dataset.onHoldUnavailable = 'true';
     submitter.disabled = true;
     submitter.setAttribute('aria-disabled', 'true');
     submitter.removeAttribute('aria-busy');
-    submitter.textContent = window.variantStrings?.soldOut || 'Sold out';
+    submitter[labelProperty] = window.variantStrings?.soldOut || 'Sold out';
   }
 
   function restoreAvailableAction(form, submitter) {
@@ -505,15 +505,28 @@
     }));
   }
 
-  async function variantForProductForm(form) {
+  const productPathFrom = (url) => new URL(url, window.location.href).pathname.match(/\/products\/[^/]+/)?.[0];
+  const productRequests = new Map();
+  function productJson(productPath) {
+    if (!productRequests.has(productPath)) {
+      const request = fetch(`${productPath}.js`).then((response) => {
+        if (!response.ok) throw new Error('This record could not be loaded. Please try again.');
+        return response.json();
+      });
+      request.catch(() => productRequests.delete(productPath));
+      productRequests.set(productPath, request);
+    }
+    return productRequests.get(productPath);
+  }
+
+  async function variantForProductForm(form, productPath) {
     const field = form.querySelector('[name="id"]');
     if (field?.value) return field.value;
 
     // Some exported Dawn-derived themes leave the selected variant field blank
     // until their own variant controller has run. Resolve the selected, sellable
     // variant from Shopify's product payload so reservation remains available.
-    const productPath = window.location.pathname.replace(/\/$/, '');
-    const product = await fetch(`${productPath}.js`).then((response) => response.json());
+    const product = await productJson(productPath);
     const selectedValues = Array.from(document.querySelectorAll(`input[form="${form.id}"][type="radio"]:checked`))
       .map((input) => input.value)
       .filter(Boolean);
@@ -526,10 +539,9 @@
     return String(variant.id);
   }
 
-  async function cacheCurrentProductMetadata(variantId) {
-    if (!window.location.pathname.includes('/products/')) return;
+  async function cacheProductMetadata(productPath, variantId) {
     try {
-      const product = await fetch(`${window.location.pathname.replace(/\/$/, '')}.js`).then((response) => response.json());
+      const product = await productJson(productPath);
       const variant = (product.variants || []).find((candidate) => String(candidate.id) === String(variantId));
       const metadata = {
         name: `${product.title || 'Reserved record'}${variant?.public_title ? ` - ${variant.public_title}` : ''}`,
@@ -542,14 +554,15 @@
     } catch {}
   }
 
-  async function addReservedItem(form, submitter) {
-    const variant = await variantForProductForm(form);
-    const quantity = Number(form.querySelector('[name="quantity"]')?.value || 1);
-    if (!variant || quantity !== 1) throw new Error('Rare items can be reserved one at a time.');
+  async function addReservedItem(form, submitter, productPath) {
     submitter.disabled = true;
     submitter.setAttribute('aria-busy', 'true');
     let unavailable = false;
+    let reserved = false;
     try {
+      const variant = await variantForProductForm(form, productPath);
+      const quantity = Number(form.querySelector('[name="quantity"]')?.value || 1);
+      if (!variant || quantity !== 1) throw new Error('Rare items can be reserved one at a time.');
       await restoreHolds();
       const created = await request('/holds', {
         method: 'POST',
@@ -558,7 +571,7 @@
       });
       activeHolds = [...activeHolds.filter((hold) => hold.id !== created.hold.id), created.hold];
       notifyOtherTabs();
-      await cacheCurrentProductMetadata(variant);
+      await cacheProductMetadata(productPath, variant);
       if (created.alreadyHeld) {
         productMessage(form, submitter, 'Your existing reservation is active and is included in secure checkout.');
       } else {
@@ -569,6 +582,7 @@
       await getCart();
       renderPanels();
       document.querySelector('cart-drawer')?.open(submitter);
+      reserved = true;
     } catch (error) {
       if (error.status === 409) {
         unavailable = true;
@@ -584,6 +598,7 @@
       if (!unavailable) submitter.disabled = false;
       submitter.removeAttribute('aria-busy');
     }
+    return reserved;
   }
 
   document.addEventListener('submit', async (event) => {
@@ -598,7 +613,35 @@
     // added only by the reservation flow below, not by both handlers.
     event.stopPropagation();
     const submitter = event.submitter || form.querySelector('[type="submit"]');
-    await addReservedItem(form, submitter);
+    await addReservedItem(form, submitter, productPathFrom(window.location.href));
+  }, true);
+
+  const replayingQuickView = new WeakSet();
+  function replayToQuickView(button) {
+    replayingQuickView.add(button);
+    button.click();
+    replayingQuickView.delete(button);
+  }
+  const closeQuickView = () => document.querySelector('.sca-fancybox-close')?.click();
+
+  // Squirai Quick View adds to cart from a jQuery click handler on .sca-qv-cartbtn; its form has no /cart/add action, so no submit reaches the listener above.
+  document.addEventListener('click', async (event) => {
+    const button = event.target.closest('.sca-qv-cartbtn');
+    if (!button || replayingQuickView.has(button)) return;
+    const form = button.form || document.querySelector('#sca-qv-add-item-form');
+    const detailHref = document.querySelector('#sca-qv-detail')?.getAttribute('href');
+    const productPath = detailHref && productPathFrom(detailHref);
+    if (!form || !productPath) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const eligible = await productJson(productPath)
+      .then((product) => cartContract.productIsEligible(product.tags, eligibleTag))
+      .catch(() => false);
+    if (!eligible) {
+      replayToQuickView(button);
+      return;
+    }
+    if (await addReservedItem(form, button, productPath)) closeQuickView();
   }, true);
 
   document.addEventListener('change', (event) => {

@@ -1,6 +1,11 @@
 (() => {
   const numericVariantId = (id) => String(id || '').replace(/^gid:\/\/shopify\/ProductVariant\//, '');
 
+  function productIsEligible(tags, eligibleTag) {
+    const wanted = String(eligibleTag || '').trim().toLocaleLowerCase();
+    return Boolean(wanted) && Array.isArray(tags) && tags.some((tag) => String(tag).trim().toLocaleLowerCase() === wanted);
+  }
+
   function missingHolds(activeHolds, cart) {
     const cartVariantIds = new Set((cart?.items || []).map((item) => String(item.variant_id)));
     return activeHolds.filter((hold) => !cartVariantIds.has(numericVariantId(hold.variantId)));
@@ -42,6 +47,7 @@
     activeHoldsFromResponse,
     availableActionLabel,
     missingHolds,
+    productIsEligible,
     secureCheckoutSummary,
     shouldRefreshAfterMutations,
     showsSoldOut,
