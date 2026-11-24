@@ -24,9 +24,9 @@ Deploy only from the tagged commit, with a clean tree.
 1. **D1 migrations**, if the release adds one. Apply them first: `cd hold-worker && npx wrangler d1 migrations apply fusetronsound --remote`.
 2. **Worker:** `cd hold-worker && npx wrangler deploy --tag vX.Y.Z --message "vX.Y.Z"`. Record the printed `Current Version ID`.
 3. **Theme extension**, if `extensions/` changed:
-   - `npx shopify app deploy --config shopify.app.test.toml --no-release --version vX.Y.Z --message "vX.Y.Z" --source-control-url https://github.com/<owner>/<repo>/releases/tag/vX.Y.Z`
-   - Then `npx shopify app release --config shopify.app.test.toml --version=<version printed by deploy> --allow-updates`.
-   - The `--version` format was first set when this file was written. Confirm on the first release that Shopify accepts `vX.Y.Z`; otherwise use its auto-generated name and record that instead.
+   - `npx shopify app deploy --config shopify.app.test.toml --message "vX.Y.Z" --source-control-url https://github.com/<owner>/<repo>/releases/tag/vX.Y.Z --allow-updates`
+   - This creates and releases the version in one step. Shopify names it `fusetron-draft-holds-test-<n>`. Record that name.
+   - Don't pass `--version vX.Y.Z` with `--no-release`. Shopify creates the version, but `shopify app release --version vX.Y.Z` then fails with "Version vX.Y.Z could not be found" (seen with v1.3.0 on 2026-11-24).
 4. Write the Worker version id and the extension version into the `CHANGELOG.md` section, and into the tag's GitHub release notes.
 5. Verify live with the `verify-fusetron-hold` skill: `doctor.mjs`, then the journeys in `.claude/skills/verify-fusetron-hold/features/README.md`. The journeys that hold real stock need `--live-hold` and approval.
 

@@ -4,7 +4,7 @@ Each version is a Git tag on `main` and matches exactly one deployment of the ho
 
 ## v1.3.0 — 2026-11-24
 
-Deployed: theme extension `<pending>`, 2026-11-24. Worker unchanged: `91d88377-a8b7-44a7-9e7a-6633967e37f7`.
+Deployed: theme extension `fusetron-draft-holds-test-28`, 2026-11-24. Worker unchanged: `91d88377-a8b7-44a7-9e7a-6633967e37f7`. An earlier, never-released app version tagged `v1.3.0` was built from the same commit; see `RELEASING.md` for why it could not be released.
 
 - **Quick View skipped the reservation.** Adding an `on-hold` record from the Quick View app's popup put it in Shopify's ordinary cart with no hold and no timer (matrix case C25). The popup's Add to cart now reserves the record like the product page does. The popup closes and the cart drawer shows the reservation and its timer. If another shopper holds the copy, the popup's button reads "Sold out". Quick View adds ordinary records exactly as before.
 - A quantity other than 1 on an `on-hold` product page now shows "Rare items can be reserved one at a time." The click used to do nothing.
