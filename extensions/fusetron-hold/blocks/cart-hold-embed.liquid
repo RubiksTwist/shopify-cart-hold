@@ -6,7 +6,7 @@
   id="on-hold-storefront"
   data-proxy-path="{{ routes.root_url }}apps/hold-reservation"
   data-eligible-tag="{{ block.settings.eligible_tag | default: 'on-hold' | escape }}"
-  data-product-tags="{{ product.tags | join: ',' | escape }}"
+  data-product-tags="{{ product.tags | json | escape }}"
   hidden
 ></div>
 

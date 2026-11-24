@@ -87,3 +87,12 @@ test('restores the add label, not the theme\'s own "Sold out", when a held copy 
   assert.equal(showsSoldOut('Sold out', strings), true);
   assert.equal(showsSoldOut('Add to cart', strings), false);
 });
+
+test('treats a record as reservable only when it carries the hold tag', () => {
+  const { productIsEligible } = globalThis.FusetronCartHold;
+  assert.equal(productIsEligible(['Noise', 'On-Hold'], 'on-hold'), true);
+  assert.equal(productIsEligible(['on-hold-later', 'noise'], 'on-hold'), false);
+  assert.equal(productIsEligible([], 'on-hold'), false);
+  assert.equal(productIsEligible(null, 'on-hold'), false);
+  assert.equal(productIsEligible([''], ''), false);
+});
