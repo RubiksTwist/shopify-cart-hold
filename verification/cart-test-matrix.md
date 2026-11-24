@@ -8,6 +8,16 @@ Fixtures: R is GATE - The Numbers, variant 45065195421915, $23. N is INSTANT - I
 
 ## Latest deployed results
 
+Extension `fusetron-draft-holds-test-28` (v1.3.0) is deployed with Worker `91d88377-a8b7-44a7-9e7a-6633967e37f7` (unchanged), on 2026-11-24. It fixes C25: an `on-hold` record added from the Quick View popup now gets a reservation.
+
+- **Served code:** `cart-hold.js` and `cart-hold-core.js` on the CDN are byte-identical to tag `v1.3.0`. The product page renders `data-product-tags` as `["on-hold"]`.
+- **C25 live** (2026-11-24T19:46Z): Quick View on R added through the hold service (201, `#D106`). The drawer showed "Reserved for 09:56 minutes" and no `/cart/add` request was made. The hold was released at once. Afterwards: no live holds.
+- **Before deploy**, the undeployed scripts ran on the live pages in Chromium, Firefox and WebKit, with the hold service mocked: Quick View reserve, Quick View on a held copy ("Sold out", no cart add), Quick View on an untagged record (Quick View's own add runs), and product-page reserve. 54/54 checks passed.
+
+Tests: 73 Worker and 8 storefront.
+
+### Previous: Worker `91d88377` (v1.2.0) + extension `test-26`
+
 Worker `91d88377-a8b7-44a7-9e7a-6633967e37f7` (v1.2.0) is deployed with extension `fusetron-draft-holds-test-26` (unchanged), on 2026-11-23, after D1 migration `0005_session_locks`. It fixes F17 and F18, which both failed live on `fe7fcbd3` first. Three independent reviews shaped the fix; see CHANGELOG v1.2.0.
 
 - **F17** (`2026-11-23T05-29-38Z-pair`): two records added at once by one shopper landed on one Draft Order (`#D90`), Shopify reported both reserved, no session lock was left, and both were released. On `fe7fcbd3` the same run made `#D87` and `#D88`.
@@ -135,7 +145,7 @@ The first checkout navigation returned `This invoice is not available yet, pleas
 | C22 | Full /cart page | R visible or explicit route to reserved checkout; no silent omission | Pending |
 | C23 | Header cart count | Native quantities plus missing reserved lines, counted once | Pending |
 | C24 | Cart subtotal | Sum of ordinary lines and missing reserved prices, counted once | Pending |
-| C25 | Collection quick-add / quick-view | Eligible item cannot bypass reservation flow | Pending; current handler is product-page scoped |
+| C25 | Collection quick-add / quick-view | Eligible item cannot bypass reservation flow | Live passed v1.3.0 (Quick View reserves R; `#D106`, released). Quick View is hidden at phone width |
 | C26 | Product variant switch | Selected variant held; sibling variant not substituted | Pending |
 
 ## Time and session behavior
