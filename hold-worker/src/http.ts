@@ -48,8 +48,7 @@ function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   return difference === 0;
 }
 
-// Constant-time, so a caller cannot learn a signature one character at a time.
-export function equalText(left: string, right: string): boolean {
+export function timingSafeEqualText(left: string, right: string): boolean {
   return equalBytes(new TextEncoder().encode(left), new TextEncoder().encode(right));
 }
 
@@ -74,11 +73,12 @@ export async function hmacHex(secret: string, message: string): Promise<string> 
   return toHex(await hmacSha256(secret, message));
 }
 
-// Shopify signed this request for our shop within the last 5 minutes.
+const SIGNATURE_MAX_AGE_MS = 5 * 60 * 1000;
+
 function freshFromShop(params: URLSearchParams, env: WorkerEnv): boolean {
   if (params.get("shop") !== env.SHOPIFY_STORE_DOMAIN) return false;
   const timestamp = Number(params.get("timestamp"));
-  return Number.isFinite(timestamp) && Math.abs(Date.now() - timestamp * 1000) <= 5 * 60 * 1000;
+  return Number.isFinite(timestamp) && Math.abs(Date.now() - timestamp * 1000) <= SIGNATURE_MAX_AGE_MS;
 }
 
 export async function validAppProxyRequest(request: Request, env: WorkerEnv): Promise<boolean> {
@@ -96,7 +96,7 @@ export async function validAppProxyRequest(request: Request, env: WorkerEnv): Pr
     .map(([key, values]) => `${key}=${values.join(",")}`)
     .sort()
     .join("");
-  return equalText(await hmacHex(sharedSecret, message), signature.toLowerCase());
+  return timingSafeEqualText(await hmacHex(sharedSecret, message), signature.toLowerCase());
 }
 
 // Shopify admin opens the embedded app with every query parameter but `hmac` signed:
@@ -110,7 +110,7 @@ export async function validAdminLaunchRequest(url: URL, env: WorkerEnv): Promise
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
     .map(([key, value]) => `${key}=${value}`)
     .join("&");
-  return equalText(await hmacHex(secret, message), hmac.toLowerCase());
+  return timingSafeEqualText(await hmacHex(secret, message), hmac.toLowerCase());
 }
 
 export async function sha256(value: string): Promise<string> {

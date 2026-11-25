@@ -1,10 +1,8 @@
 import { CHECKOUT_GRACE_MS, productVariantGid } from "./domain.ts";
-import { appSecret, equalText, hmacHex, validAdminLaunchRequest } from "./http.ts";
+import { appSecret, hmacHex, timingSafeEqualText, validAdminLaunchRequest } from "./http.ts";
 import { shopifyGraphql } from "./shopify.ts";
-import { findHeldNow, findLatestEventId, findRecentActivity } from "./store.ts";
-import type { ActivityRow, HeldRow, WorkerEnv } from "./types.ts";
-
-// The store owner's view of reservations, shown when the app opens in Shopify admin.
+import { findHeldNow, findRecentActivity } from "./store.ts";
+import type { ActivityRow, HeldRow, HoldEventType, WorkerEnv } from "./types.ts";
 
 export type ActivityKind = "reserved" | "checkout" | "released" | "expired" | "sold" | "failed" | "cleanup" | "problem";
 
@@ -24,12 +22,11 @@ interface HeldEntry {
   atCheckout: boolean;
 }
 
-// timeZone is null when Shopify did not answer: times then show in UTC.
-// Nothing here depends on the current time, so the same rows always render the same page.
 interface Snapshot {
   held: HeldEntry[];
   entries: ActivityEntry[];
   timeZone: string | null;
+  shopifyAnswered: boolean;
 }
 
 const FEED_LIMIT = 200;
@@ -43,8 +40,7 @@ type EventView = { kind: ActivityKind; sentence: (event: EventContext) => string
 const withReason = (sentence: string, details: EventDetails) =>
   details.text ? `${sentence} ${details.text.trim().replace(/\.+$/, "")}.` : sentence;
 
-// Every event type the Worker records (see recordEvent calls in holds.ts).
-const EVENTS: Record<string, EventView> = {
+const EVENTS: Record<HoldEventType, EventView> = {
   created: { kind: "reserved", sentence: ({ title }) => `Reserved "${title}".` },
   checkout_prepared: {
     kind: "checkout",
@@ -87,6 +83,8 @@ const EVENTS: Record<string, EventView> = {
   },
 };
 
+const isRecordedEvent = (type: string): type is HoldEventType => Object.hasOwn(EVENTS, type);
+
 const unknownEvent = (type: string): EventView => ({
   kind: "problem",
   sentence: ({ title, details }) =>
@@ -107,22 +105,25 @@ const KIND_LABELS: Record<ActivityKind, string> = {
   problem: "Problem",
 };
 
-function parseDetails(raw: string | null): EventDetails {
-  if (!raw) return { json: null, text: null };
+function parseJsonObject(raw: string): Record<string, unknown> | null {
   try {
     const value: unknown = JSON.parse(raw);
-    if (value && typeof value === "object" && !Array.isArray(value)) return { json: value as Record<string, unknown>, text: null };
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
   } catch {
-    // A plain sentence.
+    return null;
   }
-  return { json: null, text: raw };
+}
+
+function parseDetails(raw: string | null): EventDetails {
+  const json = raw ? parseJsonObject(raw) : null;
+  return { json, text: json ? null : raw || null };
 }
 
 const shopperLabel = (sessionHash: string) => `Shopper ${sessionHash.slice(0, 4).toUpperCase()}`;
 const fallbackTitle = (variantId: string) => `Record ${variantId.split("/").pop()}`;
 
 function activityEntry(row: ActivityRow, titles: Map<string, string>): ActivityEntry {
-  const view = EVENTS[row.event_type] ?? unknownEvent(row.event_type);
+  const view = isRecordedEvent(row.event_type) ? EVENTS[row.event_type] : unknownEvent(row.event_type);
   const title = titles.get(row.variant_id) ?? fallbackTitle(row.variant_id);
   return {
     at: row.created_at,
@@ -134,13 +135,13 @@ function activityEntry(row: ActivityRow, titles: Map<string, string>): ActivityE
 }
 
 function heldEntry(row: HeldRow, titles: Map<string, string>): HeldEntry {
-  const checkoutUntil = row.checkout_expires_at ? Date.parse(row.checkout_expires_at) + CHECKOUT_GRACE_MS : 0;
+  const checkoutUntil = row.draft_checkout_deadline ? Date.parse(row.draft_checkout_deadline) + CHECKOUT_GRACE_MS : 0;
   return {
     title: titles.get(row.variant_id) ?? fallbackTitle(row.variant_id),
     shopper: shopperLabel(row.session_hash),
     draftName: row.draft_order_name,
     heldUntil: Math.max(Date.parse(row.expires_at), checkoutUntil),
-    atCheckout: row.checkout_expires_at !== null,
+    atCheckout: row.draft_checkout_deadline !== null,
   };
 }
 
@@ -151,8 +152,10 @@ type StoreLookup = {
   };
 };
 
-// One Shopify call per render: record titles and the store's timezone.
-async function lookupStore(env: WorkerEnv, variantIds: string[]): Promise<{ titles: Map<string, string>; timeZone: string | null }> {
+async function lookupStore(
+  env: WorkerEnv,
+  variantIds: string[],
+): Promise<{ answered: boolean; titles: Map<string, string>; timeZone: string | null }> {
   const ids = [...new Set(variantIds.map(productVariantGid).filter((id): id is string => id !== null))].slice(0, 250);
   try {
     const result = await shopifyGraphql<StoreLookup>(
@@ -171,10 +174,10 @@ async function lookupStore(env: WorkerEnv, variantIds: string[]): Promise<{ titl
       if (!node?.id || !product) continue;
       titles.set(node.id, node.title && node.title !== "Default Title" ? `${product} (${node.title})` : product);
     }
-    return { titles, timeZone: knownTimeZone(result.data?.shop?.ianaTimezone) };
+    return { answered: true, titles, timeZone: knownTimeZone(result.data?.shop?.ianaTimezone) };
   } catch (error) {
     console.warn("Admin activity could not reach Shopify", error);
-    return { titles: new Map(), timeZone: null };
+    return { answered: false, titles: new Map(), timeZone: null };
   }
 }
 
@@ -190,20 +193,20 @@ function knownTimeZone(timeZone: string | undefined): string | null {
 
 const findHeld = (env: WorkerEnv) => findHeldNow(env, new Date(Date.now()).toISOString());
 
-// Every change to the page records a new event or changes how many records are held.
-const activityVersion = (latestEventId: number, heldCount: number) => `${latestEventId}.${heldCount}`;
+const activityVersion = (newestFirst: ActivityRow[], heldCount: number) => `${newestFirst[0]?.id ?? 0}.${heldCount}`;
+const NEVER_CURRENT = "";
 
 async function loadActivity(env: WorkerEnv, heldRows: HeldRow[]) {
   const rows = await findRecentActivity(env, FEED_LIMIT);
-  const { titles, timeZone } = await lookupStore(env, [...heldRows, ...rows].map((row) => row.variant_id));
+  const { answered, titles, timeZone } = await lookupStore(env, [...heldRows, ...rows].map((row) => row.variant_id));
   return {
     fragment: renderActivity({
       held: heldRows.map((row) => heldEntry(row, titles)),
       entries: rows.map((row) => activityEntry(row, titles)),
       timeZone,
+      shopifyAnswered: answered,
     }),
-    // A page drawn without Shopify's answer is never current, so the next refresh asks again.
-    version: timeZone ? activityVersion(rows[0]?.id ?? 0, heldRows.length) : "",
+    version: answered ? activityVersion(rows, heldRows.length) : NEVER_CURRENT,
     timeZone,
   };
 }
@@ -233,8 +236,7 @@ function clock(timeZone: string | null) {
 const who = (shopper: string, draftName: string | null) =>
   escapeHtml(draftName ? `${shopper} · Draft Order ${draftName}` : shopper);
 
-// The live part of the page. The page embeds it once and the refresh replaces it.
-function renderActivity({ held, entries, timeZone }: Snapshot): string {
+function renderActivity({ held, entries, timeZone, shopifyAnswered }: Snapshot): string {
   const format = clock(timeZone);
 
   const heldList = held.length
@@ -269,7 +271,7 @@ function renderActivity({ held, entries, timeZone }: Snapshot): string {
   if (openDay) days.push("</ol>");
   const feed = days.length ? days.join("") : `<p class="empty">No reservations yet.</p>`;
 
-  const fallback = timeZone
+  const fallback = shopifyAnswered
     ? ""
     : `<p class="notice">${escapeHtml("Shopify didn't answer, so records show by number and times are in UTC.")}</p>`;
 
@@ -325,7 +327,6 @@ ${body}
 </html>`;
 }
 
-// Asks for the list only when it changed: the Worker answers 204 when ?after= is still current.
 const REFRESH_SCRIPT = `
   const activity = document.getElementById("activity");
   const notice = document.getElementById("notice");
@@ -341,7 +342,6 @@ const REFRESH_SCRIPT = `
     try {
       time = new Intl.DateTimeFormat("en-US", { ...options, timeZone: timeZone || "UTC" }).format(new Date()) + (timeZone ? "" : " UTC");
     } catch {
-      // This browser does not know the store's time zone: show the viewer's own time.
       time = new Intl.DateTimeFormat("en-US", options).format(new Date());
     }
     checked.textContent = "Last checked " + time + ".";
@@ -388,10 +388,9 @@ async function validViewToken(env: WorkerEnv, token: string | null): Promise<boo
   const secret = appSecret(env);
   const [expiry, signature] = token?.split(".") ?? [];
   if (!secret || !expiry || !signature || !/^\d+$/.test(expiry) || Number(expiry) <= Date.now()) return false;
-  return equalText(await hmacHex(secret, viewTokenMessage(env, expiry)), signature);
+  return timingSafeEqualText(await hmacHex(secret, viewTokenMessage(env, expiry)), signature);
 }
 
-// GET /: the full activity page for a verified Shopify admin launch, else a status note.
 export async function adminHome(url: URL, env: WorkerEnv): Promise<Response> {
   const secret = appSecret(env);
   if (!secret || !(await validAdminLaunchRequest(url, env))) {
@@ -419,7 +418,6 @@ export async function adminHome(url: URL, env: WorkerEnv): Promise<Response> {
   );
 }
 
-// GET /admin/activity?token=…&after=<version>: 204 when the page is current, else its live part.
 export async function adminActivity(url: URL, env: WorkerEnv): Promise<Response> {
   if (!(await validViewToken(env, url.searchParams.get("token")))) {
     return new Response("Reopen the app from your Shopify admin.", {
@@ -427,8 +425,8 @@ export async function adminActivity(url: URL, env: WorkerEnv): Promise<Response>
       headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
     });
   }
-  const [latestEventId, heldRows] = await Promise.all([findLatestEventId(env), findHeld(env)]);
-  if (url.searchParams.get("after") === activityVersion(latestEventId, heldRows.length)) {
+  const [newest, heldRows] = await Promise.all([findRecentActivity(env, 1), findHeld(env)]);
+  if (url.searchParams.get("after") === activityVersion(newest, heldRows.length)) {
     return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   }
   const activity = await loadActivity(env, heldRows);

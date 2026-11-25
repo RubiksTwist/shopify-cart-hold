@@ -2060,7 +2060,6 @@ describe("admin activity page", () => {
     return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   }
 
-  // The query Shopify admin appends when it opens the embedded app.
   async function launchUrl({ shop = SHOP, timestamp = Math.floor(Date.now() / 1000) } = {}): Promise<URL> {
     const params: Record<string, string> = {
       embedded: "1",
@@ -2106,8 +2105,6 @@ describe("admin activity page", () => {
     return { env, sqlite, hold, event };
   }
 
-  // Session A reserved three records, went to checkout and let all three run out.
-  // Session B reserved one and removed it. Two more holds are live right now.
   function seedTypicalDay({ hold, event }: ReturnType<typeof setup>) {
     for (const variant of ["111", "222", "333"]) {
       const id = hold({ variant, session: SESSION_A, status: "expired", draft: "1", createdAt: minutes(-40), expiresAt: minutes(-10), checkoutAt: minutes(-35), releasedAt: minutes(-10) });
@@ -2311,11 +2308,36 @@ describe("admin activity page", () => {
     const seed = setup();
     const id = seed.hold({ variant: "111", session: SESSION_A, status: "failed", createdAt: minutes(-3), expiresAt: minutes(7) });
     seed.event(id, "mystery_event", "<b>bold</b> claim", minutes(-1));
+    seed.event(id, "toString", null, minutes(-2));
     mockStore({ "111": "Nature Of Nature" });
     const { ctx, flush } = makeCtx();
     const html = await (await worker.fetch(new Request(await launchUrl()), seed.env as any, ctx)).text();
     assert.match(html, /<li class="kind-problem">(?:(?!<\/li>).)*<span class="badge">Problem<\/span>/);
     assert.match(html, /Unrecognized event &quot;mystery_event&quot; for &quot;Nature Of Nature&quot;\. &lt;b&gt;bold&lt;\/b&gt; claim\.</);
+    assert.match(html, /Unrecognized event &quot;toString&quot; for &quot;Nature Of Nature&quot;\.</);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("shows UTC times, without blaming Shopify, when the store's time zone is one the Worker does not know", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    const calls = installShopifyFetchMock((_query, variables) => ({
+      data: {
+        shop: { ianaTimezone: "Mars/Olympus_Mons" },
+        nodes: (variables.ids as string[]).map((id) => ({ id, title: "Default Title", product: { title: `Title ${id.split("/").pop()}` } })),
+      },
+    }));
+    const { ctx, flush } = makeCtx();
+    const { html, version, poll } = await openPage(seed, ctx);
+    assert.match(html, /Reserved &quot;Title 111&quot;\./);
+    assert.match(html, /<time datetime="[^"]+">\d{1,2}:\d{2}\s[AP]M UTC<\/time>/);
+    assert.doesNotMatch(html, /Shopify didn&#39;t answer/);
+    assert.match(html, /data-time-zone=""/);
+    assert.equal(version, "9.2");
+    const callsBefore = calls.length;
+    assert.equal((await poll(version)).status, 204);
+    assert.equal(calls.length, callsBefore);
     await flush();
     seed.sqlite.close();
   });

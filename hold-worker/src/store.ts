@@ -1,11 +1,11 @@
 ﻿import { ARCHIVE_AFTER_DAYS, CHECKOUT_GRACE_MS, now } from "./domain.ts";
 import { sha256 } from "./http.ts";
-import type { ActivityRow, HeldRow, Hold, ResolvableHoldStatus, WorkerEnv } from "./types.ts";
+import type { ActivityRow, HeldRow, Hold, HoldEventType, ResolvableHoldStatus, WorkerEnv } from "./types.ts";
 
 const HOLD_COLUMNS =
   "id, variant_id, session_hash, draft_order_id, draft_order_name, invoice_url, status, created_at, expires_at, released_at, last_error";
 
-export async function recordEvent(env: WorkerEnv, holdId: string, eventType: string, details?: string): Promise<void> {
+export async function recordEvent(env: WorkerEnv, holdId: string, eventType: HoldEventType, details?: string): Promise<void> {
   await env.DB.prepare(
     "INSERT INTO hold_events (hold_id, event_type, details, created_at) VALUES (?, ?, ?, ?)",
   )
@@ -115,13 +115,12 @@ export async function findExpiredHolds(env: WorkerEnv, timestamp: string): Promi
   return expired.results;
 }
 
-// Holds still reserving their copy: before their deadline, or in checkout grace.
 export async function findHeldNow(env: WorkerEnv, timestamp: string): Promise<HeldRow[]> {
   const rows = await env.DB.prepare(
     `SELECT variant_id, session_hash, draft_order_name, expires_at,
        (SELECT MAX(checkout.expires_at) FROM holds AS checkout
         WHERE checkout.draft_order_id = holds.draft_order_id AND checkout.status = 'active'
-          AND checkout.checkout_started_at IS NOT NULL) AS checkout_expires_at
+          AND checkout.checkout_started_at IS NOT NULL) AS draft_checkout_deadline
      FROM holds WHERE status = 'active' AND released_at IS NULL AND expires_at IS NOT NULL
        AND (expires_at > ? OR ${inCheckoutGrace("holds.draft_order_id")})
      ORDER BY expires_at ASC`,
@@ -131,7 +130,6 @@ export async function findHeldNow(env: WorkerEnv, timestamp: string): Promise<He
   return rows.results;
 }
 
-// Newest events first, archived holds included.
 export async function findRecentActivity(env: WorkerEnv, limit: number): Promise<ActivityRow[]> {
   const rows = await env.DB.prepare(
     `SELECT e.id, e.event_type, e.details, e.created_at, h.variant_id, h.session_hash, h.draft_order_name, h.checkout_started_at
@@ -141,14 +139,6 @@ export async function findRecentActivity(env: WorkerEnv, limit: number): Promise
     .bind(limit)
     .all<ActivityRow>();
   return rows.results;
-}
-
-// The id of the event findRecentActivity would list first, or 0 when there is none.
-export async function findLatestEventId(env: WorkerEnv): Promise<number> {
-  const row = await env.DB.prepare(
-    "SELECT e.id FROM hold_events AS e JOIN holds AS h ON h.id = e.hold_id ORDER BY e.id DESC LIMIT 1",
-  ).first<{ id: number }>();
-  return row?.id ?? 0;
 }
 
 export async function draftInCheckoutGrace(env: WorkerEnv, draftOrderId: string, timestamp: string): Promise<boolean> {

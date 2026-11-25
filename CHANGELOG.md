@@ -12,6 +12,10 @@ Deployed: not yet. Worker `<deployment id>` (`fusetron-hold-test`). Theme extens
 - New Worker route `GET /admin/activity?token=…&after=…` serves the refreshed list, or `204 No Content` when nothing changed since the version in `after`. The token comes with the page and lasts 8 hours. After that the page says "Reopen the app from your Shopify admin to keep this updating."
 - If Shopify doesn't answer, the page still loads. It names records by number, shows times in UTC, and asks Shopify again at every check until it answers.
 
+Known limit:
+
+- A record renamed in Shopify, or a changed store timezone, shows on the page at the next reservation event or when the app is reopened.
+
 ## v1.3.0 — 2026-11-24
 
 Deployed: theme extension `fusetron-draft-holds-test-28`, 2026-11-24. Worker unchanged: `91d88377-a8b7-44a7-9e7a-6633967e37f7`. An earlier, never-released app version tagged `v1.3.0` was built from the same commit; see `RELEASING.md` for why it could not be released.

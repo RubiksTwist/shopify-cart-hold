@@ -21,6 +21,15 @@ export type HoldStatus =
 
 export type ResolvableHoldStatus = "released" | "expired" | "completed";
 
+export type HoldEventType =
+  | ResolvableHoldStatus
+  | "created"
+  | "checkout_prepared"
+  | "release_pending"
+  | "failed"
+  | "orphan_draft_deleted"
+  | "orphan_draft_cleanup_failed";
+
 export type ShopifyAccessToken = { value: string; expiresAt: number };
 
 export type Hold = {
@@ -48,14 +57,12 @@ export type ActivityRow = {
   checkout_started_at: string | null;
 };
 
-// checkout_expires_at: the latest deadline among holds on the same Draft Order whose
-// checkout started; that draft stays held CHECKOUT_GRACE_MS past it.
 export type HeldRow = {
   variant_id: string;
   session_hash: string;
   draft_order_name: string | null;
   expires_at: string;
-  checkout_expires_at: string | null;
+  draft_checkout_deadline: string | null;
 };
 
 export type PublicHold = {
