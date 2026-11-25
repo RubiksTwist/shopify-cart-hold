@@ -99,6 +99,20 @@ export async function validAppProxyRequest(request: Request, env: WorkerEnv): Pr
   return equalText(await hmacHex(sharedSecret, message), signature.toLowerCase());
 }
 
+// Shopify admin opens the embedded app with every query parameter but `hmac` signed:
+// sorted by key, joined as key=value with &, HMAC-SHA256 hex with the app secret.
+export async function validAdminLaunchRequest(url: URL, env: WorkerEnv): Promise<boolean> {
+  const hmac = url.searchParams.get("hmac");
+  const secret = appSecret(env);
+  if (!hmac || !secret || !freshFromShop(url.searchParams, env)) return false;
+  const message = [...url.searchParams]
+    .filter(([key]) => key !== "hmac")
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([key, value]) => `${key}=${value}`)
+    .join("&");
+  return equalText(await hmacHex(secret, message), hmac.toLowerCase());
+}
+
 export async function sha256(value: string): Promise<string> {
   return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
 }

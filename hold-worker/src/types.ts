@@ -37,6 +37,26 @@ export type Hold = {
   last_error: string | null;
 };
 
+export type ActivityRow = {
+  event_type: string;
+  details: string | null;
+  created_at: string;
+  variant_id: string;
+  session_hash: string;
+  draft_order_name: string | null;
+  checkout_started_at: string | null;
+};
+
+// checkout_expires_at: the latest deadline among holds on the same Draft Order whose
+// checkout started; that draft stays held CHECKOUT_GRACE_MS past it.
+export type HeldRow = {
+  variant_id: string;
+  session_hash: string;
+  draft_order_name: string | null;
+  expires_at: string;
+  checkout_expires_at: string | null;
+};
+
 export type PublicHold = {
   id: string;
   variantId: string;
