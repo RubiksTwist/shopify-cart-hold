@@ -13,7 +13,8 @@ Surfaces, in order of importance:
 
 1. **Live storefront** (primary). It is the only place the whole chain runs. There is one store, one deployed Worker, and one D1 database. Nothing is isolated except the browser.
 2. **Local Worker** (`wrangler dev`). Use it for routing and guard checks on code that is not deployed yet. It has no Shopify secret, so it cannot create holds.
-3. **Embedded admin app** (repo root, `npm run dev` = `shopify app dev`). This is the template's admin page. It needs an interactive Shopify CLI login and is not covered here.
+3. **App page in Shopify admin.** Since v1.4.0 the app opens the Worker's reservation activity page (`hold-worker/src/admin.ts`). It shows activity only for a launch that Shopify admin signed, so it can't be driven from here. `service-guards` checks that an unsigned visit gets the status card.
+4. **Embedded admin app** (repo root, `npm run dev` = `shopify app dev`). This is the template's admin page. It is not deployed, needs an interactive Shopify CLI login, and is not covered here.
 
 Everything you run here verifies **what is deployed**. Verifying an undeployed change on the live surface means deploying first (`npx wrangler deploy` in `hold-worker/`, `npm run deploy` for the extension). Deploying is a production change. Get the user's approval first.
 

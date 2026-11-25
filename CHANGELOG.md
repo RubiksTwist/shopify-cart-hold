@@ -4,7 +4,7 @@ Each version is a Git tag on `main` and matches exactly one deployment of the ho
 
 ## v1.4.0 — 2026-11-25
 
-Deployed: Worker `PENDING` (`fusetron-hold-test`). Theme extension unchanged: `fusetron-draft-holds-test-28`. No D1 migration.
+Deployed: Worker `6372f531-a5ad-4909-a596-c035ba08cfb5` (`fusetron-hold-test`), 2026-11-25, cron `*/5 * * * *`. Theme extension unchanged: `fusetron-draft-holds-test-28`. No D1 migration.
 
 - **Reservation activity in the Shopify admin.** Opening the app in Shopify admin used to show only a static status card. It now lists the records held right now, each with the time it is held until (`Reserved until 3:58 PM`, or `At checkout, held until 4:08 PM`), and the newest 200 reservation events in plain English, such as `Reserved "Record Title".`, `Went to checkout with 3 reserved records.` and `"Record Title" is back on sale. The 10-minute timer ran out.` Events are grouped under their full date in the store's timezone, and each names its shopper (`Shopper 3609`) and Draft Order.
 - The page checks for new activity every 15 seconds while the tab is visible, and loads the full list only when something changed. It shows when it last checked.
