@@ -6,9 +6,10 @@ Each version is a Git tag on `main` and matches exactly one deployment of the ho
 
 Deployed: not yet. Worker `<deployment id>` (`fusetron-hold-test`). Theme extension unchanged: `fusetron-draft-holds-test-28`. No D1 migration.
 
-- **Reservation activity in the Shopify admin.** Opening the app in Shopify admin used to show only a static status card. It now lists the records held right now, with the time each has left, and the newest 200 reservation events in plain English, such as `Reserved "Record Title"`, `Went to checkout with 3 reserved records` and `"Record Title" went back on sale — the 10-minute timer ran out`. Events are grouped by day in the store's timezone, and each names its shopper (`Shopper 3609`) and Draft Order. The list refreshes every 15 seconds while the tab is visible.
+- **Reservation activity in the Shopify admin.** Opening the app in Shopify admin used to show only a static status card. It now lists the records held right now, each with the time it is held until (`Reserved until 3:58 PM`, or `At checkout, held until 4:08 PM`), and the newest 200 reservation events in plain English, such as `Reserved "Record Title".`, `Went to checkout with 3 reserved records.` and `"Record Title" is back on sale. The 10-minute timer ran out.` Events are grouped under their full date in the store's timezone, and each names its shopper (`Shopper 3609`) and Draft Order.
+- The page checks for new activity every 15 seconds while the tab is visible, and loads the full list only when something changed. It shows when it last checked.
 - The page shows activity only when Shopify admin opened it: the Worker checks the launch request's `hmac`, shop and timestamp. A direct visit to the Worker's URL shows the old status text and "Open this app from your Shopify admin to see reservation activity."
-- New Worker route `GET /admin/activity?token=…` serves the refreshed list. The token comes with the page and lasts 8 hours. After that the page says "Reopen the app from your Shopify admin to keep this updating."
+- New Worker route `GET /admin/activity?token=…&after=…` serves the refreshed list, or `204 No Content` when nothing changed since the version in `after`. The token comes with the page and lasts 8 hours. After that the page says "Reopen the app from your Shopify admin to keep this updating."
 - If Shopify doesn't answer, the page still loads. It names records by number and shows times in UTC.
 
 ## v1.3.0 — 2026-11-24
