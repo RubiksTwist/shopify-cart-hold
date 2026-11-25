@@ -1,7 +1,7 @@
 import { CHECKOUT_GRACE_MS, productVariantGid } from "./domain.ts";
 import { appSecret, equalText, hmacHex, validAdminLaunchRequest } from "./http.ts";
 import { shopifyGraphql } from "./shopify.ts";
-import { findHeldNow, findRecentActivity } from "./store.ts";
+import { findHeldNow, findLatestEventId, findRecentActivity } from "./store.ts";
 import type { ActivityRow, HeldRow, WorkerEnv } from "./types.ts";
 
 // The store owner's view of reservations, shown when the app opens in Shopify admin.
@@ -25,11 +25,11 @@ interface HeldEntry {
 }
 
 // timeZone is null when Shopify did not answer: times then show in UTC.
+// Nothing here depends on the current time, so the same rows always render the same page.
 interface Snapshot {
   held: HeldEntry[];
   entries: ActivityEntry[];
   timeZone: string | null;
-  now: number;
 }
 
 const FEED_LIMIT = 200;
@@ -41,56 +41,56 @@ type EventContext = { title: string; details: EventDetails; checkoutStarted: boo
 type EventView = { kind: ActivityKind; sentence: (event: EventContext) => string };
 
 const withReason = (sentence: string, details: EventDetails) =>
-  details.text ? `${sentence}: ${details.text.replace(/\.$/, "")}` : sentence;
+  details.text ? `${sentence} ${details.text.trim().replace(/\.+$/, "")}.` : sentence;
 
 // Every event type the Worker records (see recordEvent calls in holds.ts).
 const EVENTS: Record<string, EventView> = {
-  created: { kind: "reserved", sentence: ({ title }) => `Reserved "${title}"` },
+  created: { kind: "reserved", sentence: ({ title }) => `Reserved "${title}".` },
   checkout_prepared: {
     kind: "checkout",
     sentence: ({ details }) => {
       const count = Number(details.json?.heldCount);
-      if (!Number.isInteger(count) || count < 1) return "Went to checkout";
-      return `Went to checkout with ${count} reserved record${count === 1 ? "" : "s"}`;
+      if (!Number.isInteger(count) || count < 1) return "Went to checkout.";
+      return `Went to checkout with ${count} reserved record${count === 1 ? "" : "s"}.`;
     },
   },
   released: {
     kind: "released",
     sentence: ({ title, details }) =>
       details.json?.source === "webhook_delete"
-        ? `"${title}" went back on sale — its Draft Order was deleted in Shopify`
-        : `"${title}" went back on sale — removed from the cart`,
+        ? `"${title}" is back on sale. Its Draft Order was deleted in Shopify.`
+        : `"${title}" is back on sale. The shopper removed it from the cart.`,
   },
   release_pending: {
     kind: "released",
-    sentence: ({ title }) => `"${title}" is going back on sale — waiting for Shopify to confirm`,
+    sentence: ({ title }) => `"${title}" is going back on sale. Waiting for Shopify to confirm.`,
   },
   expired: {
     kind: "expired",
     sentence: ({ title, checkoutStarted }) =>
       checkoutStarted
-        ? `"${title}" went back on sale — checkout wasn't paid in time`
-        : `"${title}" went back on sale — the 10-minute timer ran out`,
+        ? `"${title}" is back on sale. Checkout wasn't paid in time.`
+        : `"${title}" is back on sale. The 10-minute timer ran out.`,
   },
-  completed: { kind: "sold", sentence: ({ title }) => `"${title}" sold` },
+  completed: { kind: "sold", sentence: ({ title }) => `"${title}" sold.` },
   failed: {
     kind: "failed",
-    sentence: ({ title, details }) => withReason(`A reservation of "${title}" didn't go through`, details),
+    sentence: ({ title, details }) => withReason(`A reservation of "${title}" didn't go through.`, details),
   },
   orphan_draft_deleted: {
     kind: "cleanup",
-    sentence: ({ title }) => `Deleted a leftover Draft Order for "${title}"`,
+    sentence: ({ title }) => `Deleted a leftover Draft Order for "${title}".`,
   },
   orphan_draft_cleanup_failed: {
     kind: "problem",
-    sentence: ({ title, details }) => withReason(`Couldn't delete a leftover Draft Order for "${title}"`, details),
+    sentence: ({ title, details }) => withReason(`Couldn't delete a leftover Draft Order for "${title}".`, details),
   },
 };
 
 const unknownEvent = (type: string): EventView => ({
   kind: "problem",
   sentence: ({ title, details }) =>
-    withReason(`Unrecognized event "${type}" for "${title}"`, {
+    withReason(`Unrecognized event "${type}" for "${title}".`, {
       json: null,
       text: details.text ?? (details.json && JSON.stringify(details.json)),
     }),
@@ -188,18 +188,22 @@ function knownTimeZone(timeZone: string | undefined): string | null {
   }
 }
 
-async function loadSnapshot(env: WorkerEnv): Promise<Snapshot> {
-  const now = Date.now();
-  const [rows, heldRows] = await Promise.all([
-    findRecentActivity(env, FEED_LIMIT),
-    findHeldNow(env, new Date(now).toISOString()),
-  ]);
+const findHeld = (env: WorkerEnv) => findHeldNow(env, new Date(Date.now()).toISOString());
+
+// Every change to the page records a new event or changes how many records are held.
+const activityVersion = (latestEventId: number, heldCount: number) => `${latestEventId}.${heldCount}`;
+
+async function loadActivity(env: WorkerEnv, heldRows: HeldRow[]) {
+  const rows = await findRecentActivity(env, FEED_LIMIT);
   const { titles, timeZone } = await lookupStore(env, [...heldRows, ...rows].map((row) => row.variant_id));
   return {
-    held: heldRows.map((row) => heldEntry(row, titles)),
-    entries: rows.map((row) => activityEntry(row, titles)),
+    fragment: renderActivity({
+      held: heldRows.map((row) => heldEntry(row, titles)),
+      entries: rows.map((row) => activityEntry(row, titles)),
+      timeZone,
+    }),
+    version: activityVersion(rows[0]?.id ?? 0, heldRows.length),
     timeZone,
-    now,
   };
 }
 
@@ -216,41 +220,32 @@ function clock(timeZone: string | null) {
   const zone = timeZone ?? "UTC";
   const suffix = timeZone ? "" : " UTC";
   const time = new Intl.DateTimeFormat("en-US", { timeZone: zone, hour: "numeric", minute: "2-digit" });
-  const seconds = new Intl.DateTimeFormat("en-US", { timeZone: zone, hour: "numeric", minute: "2-digit", second: "2-digit" });
   const dayKey = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" });
   const dayName = new Intl.DateTimeFormat("en-US", { timeZone: zone, weekday: "long", month: "long", day: "numeric" });
   return {
     time: (at: number) => time.format(at) + suffix,
-    seconds: (at: number) => seconds.format(at) + suffix,
     dayKey: (at: number) => dayKey.format(at),
     dayName: (at: number) => dayName.format(at),
   };
-}
-
-function minutesLeft(until: number, now: number): string {
-  const minutes = Math.ceil((until - now) / 60_000);
-  return minutes <= 1 ? "under a minute left" : `${minutes} min left`;
 }
 
 const who = (shopper: string, draftName: string | null) =>
   escapeHtml(draftName ? `${shopper} · Draft Order ${draftName}` : shopper);
 
 // The live part of the page. The page embeds it once and the refresh replaces it.
-function renderActivity({ held, entries, timeZone, now }: Snapshot): string {
+function renderActivity({ held, entries, timeZone }: Snapshot): string {
   const format = clock(timeZone);
 
   const heldList = held.length
     ? `<ul class="held">${held
         .map(
           (hold) => `<li><span class="title">${escapeHtml(hold.title)}</span><span class="when">${escapeHtml(
-            hold.atCheckout ? `Checkout started — held until ${format.time(hold.heldUntil)}` : minutesLeft(hold.heldUntil, now),
+            `${hold.atCheckout ? "At checkout, held until" : "Reserved until"} ${format.time(hold.heldUntil)}`,
           )}</span><span class="who">${who(hold.shopper, hold.draftName)}</span></li>`,
         )
         .join("")}</ul>`
     : `<p class="empty">Nothing is reserved right now.</p>`;
 
-  const today = format.dayKey(now);
-  const yesterday = format.dayKey(now - 24 * 60 * 60 * 1000);
   const days: string[] = [];
   let openDay: string | null = null;
   for (const entry of entries) {
@@ -258,8 +253,7 @@ function renderActivity({ held, entries, timeZone, now }: Snapshot): string {
     const key = format.dayKey(at);
     if (key !== openDay) {
       if (openDay) days.push("</ol>");
-      const label = key === today ? "Today" : key === yesterday ? "Yesterday" : format.dayName(at);
-      days.push(`<h3>${escapeHtml(label)}</h3><ol class="feed">`);
+      days.push(`<h3>${escapeHtml(format.dayName(at))}</h3><ol class="feed">`);
       openDay = key;
     }
     days.push(
@@ -274,13 +268,11 @@ function renderActivity({ held, entries, timeZone, now }: Snapshot): string {
   if (openDay) days.push("</ol>");
   const feed = days.length ? days.join("") : `<p class="empty">No reservations yet.</p>`;
 
-  const updated = timeZone
-    ? `Updated ${format.seconds(now)}`
-    : `Updated ${format.seconds(now)}. Shopify didn't answer, so records show by number and times are in UTC.`;
+  const fallback = timeZone
+    ? ""
+    : `<p class="updated">${escapeHtml("Shopify didn't answer, so records show by number and times are in UTC.")}</p>`;
 
-  return `<section><h2>Held right now</h2>${heldList}</section><section><h2>Recent activity</h2>${feed}</section><p class="updated">${escapeHtml(
-    updated,
-  )}</p>`;
+  return `<section><h2>Held right now</h2>${heldList}</section><section><h2>Recent activity</h2>${feed}</section>${fallback}`;
 }
 
 const STYLE = `
@@ -333,34 +325,49 @@ ${body}
 </html>`;
 }
 
+// Asks for the list only when it changed: the Worker answers 204 when ?after= is still current.
 const REFRESH_SCRIPT = `
   const activity = document.getElementById("activity");
   const notice = document.getElementById("notice");
-  const source = "/admin/activity?token=" + encodeURIComponent(activity.dataset.token);
+  const checked = document.getElementById("checked");
+  const source = "/admin/activity?token=" + encodeURIComponent(activity.dataset.token) + "&after=";
+  let version = activity.dataset.version;
+  let timeZone = activity.dataset.timeZone;
   let stopped = false;
   function show(message) { notice.textContent = message; notice.hidden = false; }
+  function stamp() {
+    const format = new Intl.DateTimeFormat("en-US", { timeZone: timeZone || "UTC", hour: "numeric", minute: "2-digit", second: "2-digit" });
+    checked.textContent = "Last checked " + format.format(new Date()) + (timeZone ? "" : " UTC");
+  }
   async function refresh() {
     if (stopped || document.hidden) return;
     try {
-      const response = await fetch(source, { cache: "no-store" });
+      const response = await fetch(source + encodeURIComponent(version), { cache: "no-store" });
       if (response.status === 401) {
         stopped = true;
         show("Reopen the app from your Shopify admin to keep this updating.");
         return;
       }
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      activity.innerHTML = await response.text();
+      if (response.status === 200) {
+        activity.innerHTML = await response.text();
+        version = response.headers.get("x-activity-version") || "";
+        timeZone = response.headers.get("x-activity-time-zone") || "";
+      } else if (response.status !== 204) {
+        throw new Error("HTTP " + response.status);
+      }
       notice.hidden = true;
+      stamp();
     } catch {
       show("Couldn't update just now. Trying again shortly.");
     }
   }
+  stamp();
   setInterval(refresh, ${REFRESH_MS});
   document.addEventListener("visibilitychange", refresh);
 `;
 
-function html(body: string, status = 200): Response {
-  return new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+function html(body: string, headers: Record<string, string> = {}): Response {
+  return new Response(body, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...headers } });
 }
 
 const viewTokenMessage = (env: WorkerEnv, expiry: string) => `admin-activity:${env.SHOPIFY_STORE_DOMAIN}:${expiry}`;
@@ -390,19 +397,23 @@ export async function adminHome(url: URL, env: WorkerEnv): Promise<Response> {
     </main>`),
     );
   }
-  const [token, snapshot] = await Promise.all([issueViewToken(env, secret), loadSnapshot(env)]);
+  const [token, heldRows] = await Promise.all([issueViewToken(env, secret), findHeld(env)]);
+  const activity = await loadActivity(env, heldRows);
   return html(
     page(`    <main>
       <h1>Reservation activity</h1>
-      <p>What shoppers did with on-hold records at <code>${escapeHtml(env.SHOPIFY_STORE_DOMAIN)}</code>. Refreshes every ${REFRESH_MS / 1000} seconds.</p>
-      <p id="notice" class="notice" hidden></p>
-      <div id="activity" data-token="${escapeHtml(token)}">${renderActivity(snapshot)}</div>
+      <p>What shoppers did with on-hold records at <code>${escapeHtml(env.SHOPIFY_STORE_DOMAIN)}</code>. This page checks for new activity every ${REFRESH_MS / 1000} seconds.</p>
+      <p id="notice" class="notice" role="status" hidden></p>
+      <div id="activity" data-token="${escapeHtml(token)}" data-version="${escapeHtml(activity.version)}" data-time-zone="${escapeHtml(
+        activity.timeZone ?? "",
+      )}">${activity.fragment}</div>
+      <p id="checked" class="updated"></p>
     </main>
     <script>${REFRESH_SCRIPT}</script>`),
   );
 }
 
-// GET /admin/activity?token=…: the live part of the page, for the refresh.
+// GET /admin/activity?token=…&after=<version>: 204 when the page is current, else its live part.
 export async function adminActivity(url: URL, env: WorkerEnv): Promise<Response> {
   if (!(await validViewToken(env, url.searchParams.get("token")))) {
     return new Response("Reopen the app from your Shopify admin.", {
@@ -410,5 +421,13 @@ export async function adminActivity(url: URL, env: WorkerEnv): Promise<Response>
       headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
     });
   }
-  return html(renderActivity(await loadSnapshot(env)));
+  const [latestEventId, heldRows] = await Promise.all([findLatestEventId(env), findHeld(env)]);
+  if (url.searchParams.get("after") === activityVersion(latestEventId, heldRows.length)) {
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  }
+  const activity = await loadActivity(env, heldRows);
+  return html(activity.fragment, {
+    "x-activity-version": activity.version,
+    "x-activity-time-zone": activity.timeZone ?? "",
+  });
 }

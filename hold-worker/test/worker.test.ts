@@ -2138,6 +2138,30 @@ describe("admin activity page", () => {
   }
 
   const tokenFrom = (html: string) => html.match(/data-token="([^"]+)"/)?.[1] ?? "";
+  const versionFrom = (html: string) => html.match(/data-version="([^"]*)"/)?.[1] ?? "";
+  const dayName = (at: string, timeZone: string) =>
+    new Intl.DateTimeFormat("en-US", { timeZone, weekday: "long", month: "long", day: "numeric" }).format(Date.parse(at));
+
+  async function openPage(seed: ReturnType<typeof setup>, ctx: ReturnType<typeof makeCtx>["ctx"]) {
+    const html = await (await worker.fetch(new Request(await launchUrl()), seed.env as any, ctx)).text();
+    const poll = (after?: string) =>
+      worker.fetch(
+        new Request(`https://worker.example/admin/activity?token=${encodeURIComponent(tokenFrom(html))}${after === undefined ? "" : `&after=${encodeURIComponent(after)}`}`),
+        seed.env as any,
+        ctx,
+      );
+    return { html, version: versionFrom(html), poll };
+  }
+
+  async function atTime<T>(offsetMs: number, run: () => Promise<T>): Promise<T> {
+    const realNow = Date.now;
+    Date.now = () => realNow() + offsetMs;
+    try {
+      return await run();
+    } finally {
+      Date.now = realNow;
+    }
+  }
 
   it("an unsigned visit shows only the status note, never activity", async () => {
     const seed = setup();
@@ -2170,19 +2194,25 @@ describe("admin activity page", () => {
     const html = await response.text();
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("x-frame-options"), null);
-    assert.match(html, /Reserved &quot;Nature Of Nature&quot;/);
-    assert.match(html, /Went to checkout with 3 reserved records/);
-    assert.match(html, /&quot;The Numbers&quot; went back on sale — checkout wasn&#39;t paid in time/);
-    assert.match(html, /&quot;Instant&quot; went back on sale — removed from the cart/);
+    assert.match(html, /Reserved &quot;Nature Of Nature&quot;\.</);
+    assert.match(html, /Went to checkout with 3 reserved records\.</);
+    assert.match(html, /&quot;The Numbers&quot; is back on sale\. Checkout wasn&#39;t paid in time\.</);
+    assert.match(html, /&quot;Instant&quot; is back on sale\. The shopper removed it from the cart\.</);
     assert.match(html, /Shopper 3609 · Draft Order #D1/);
     assert.match(html, /Shopper C0FF/);
     assert.match(html, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt; &amp; Co/);
     assert.doesNotMatch(html, /<script>alert/);
-    assert.match(html, /<h3>Today<\/h3>/);
-    assert.match(html, /Live One<\/span><span class="when">5 min left/);
-    assert.match(html, /Paying Now<\/span><span class="when">Checkout started — held until \d{1,2}:\d{2}\s[AP]M</);
+    assert.match(html, new RegExp(`<h3>${dayName(minutes(-6), "America/Toronto")}</h3>`));
+    assert.doesNotMatch(html, /Today|Yesterday|min left|Updated/);
+    assert.doesNotMatch(html, /[—–]/);
+    assert.match(html, /Live One<\/span><span class="when">Reserved until \d{1,2}:\d{2}\s[AP]M</);
+    assert.match(html, /Paying Now<\/span><span class="when">At checkout, held until \d{1,2}:\d{2}\s[AP]M</);
     assert.doesNotMatch(html, /Instant<\/span><span class="when">/);
     assert.match(html, /data-token="\d+\.[0-9a-f]{64}"/);
+    assert.match(html, /data-version="9\.2"/);
+    assert.match(html, /data-time-zone="America\/Toronto"/);
+    assert.match(html, /<p id="checked" class="updated"><\/p>/);
+    assert.match(html, /checks for new activity every 15 seconds/);
     assert.equal(calls.filter((call) => call.query).length, 1);
     await flush();
     seed.sqlite.close();
@@ -2224,9 +2254,10 @@ describe("admin activity page", () => {
     const ok = await fetchFragment(token);
     assert.equal(ok.status, 200);
     const fragment = await ok.text();
-    assert.match(fragment, /Reserved &quot;Nature Of Nature&quot;/);
-    assert.match(fragment, /Updated \d{1,2}:\d{2}:\d{2}\s[AP]M/);
-    assert.doesNotMatch(fragment, /<html|<script/);
+    assert.match(fragment, /Reserved &quot;Nature Of Nature&quot;\./);
+    assert.doesNotMatch(fragment, /<html|<script|Updated/);
+    assert.equal(ok.headers.get("x-activity-version"), "9.2");
+    assert.equal(ok.headers.get("x-activity-time-zone"), "America/Toronto");
 
     const [expiry, signature] = token.split(".");
     const past = String(Date.now() - 1000);
@@ -2253,13 +2284,17 @@ describe("admin activity page", () => {
     seedTypicalDay(seed);
     installShopifyFetchMock(() => ({ errors: [{ message: "Throttled" }] }));
     const { ctx, flush } = makeCtx();
-    const response = await worker.fetch(new Request(await launchUrl()), seed.env as any, ctx);
-    const html = await response.text();
-    assert.equal(response.status, 200);
-    assert.match(html, /Reserved &quot;Record 111&quot;/);
-    assert.match(html, /Went to checkout with 3 reserved records/);
+    const { html, poll } = await openPage(seed, ctx);
+    assert.match(html, /Reserved &quot;Record 111&quot;\./);
+    assert.match(html, /Went to checkout with 3 reserved records\./);
     assert.match(html, /<time datetime="[^"]+">\d{1,2}:\d{2}\s[AP]M UTC<\/time>/);
-    assert.match(html, /Shopify didn&#39;t answer/);
+    assert.match(html, /Reserved until \d{1,2}:\d{2}\s[AP]M UTC</);
+    assert.match(html, /<p class="updated">Shopify didn&#39;t answer, so records show by number and times are in UTC\.<\/p>/);
+    assert.match(html, /data-time-zone=""/);
+    const response = await poll();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-activity-time-zone"), "");
+    assert.match(await response.text(), /Shopify didn&#39;t answer/);
     await flush();
     seed.sqlite.close();
   });
@@ -2272,7 +2307,67 @@ describe("admin activity page", () => {
     const { ctx, flush } = makeCtx();
     const html = await (await worker.fetch(new Request(await launchUrl()), seed.env as any, ctx)).text();
     assert.match(html, /<li class="kind-problem">(?:(?!<\/li>).)*<span class="badge">Problem<\/span>/);
-    assert.match(html, /Unrecognized event &quot;mystery_event&quot; for &quot;Nature Of Nature&quot;: &lt;b&gt;bold&lt;\/b&gt; claim/);
+    assert.match(html, /Unrecognized event &quot;mystery_event&quot; for &quot;Nature Of Nature&quot;\. &lt;b&gt;bold&lt;\/b&gt; claim\.</);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("an idle refresh answers 204 without asking Shopify, and a new event brings the list back", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    const calls = mockStore({ "111": "Nature Of Nature", "555": "Live One" });
+    const { ctx, flush } = makeCtx();
+    const { version, poll } = await openPage(seed, ctx);
+    assert.equal(version, "9.2");
+
+    const callsBefore = calls.length;
+    const idle = await poll(version);
+    assert.equal(idle.status, 204);
+    assert.equal(idle.headers.get("cache-control"), "no-store");
+    assert.equal(await idle.text(), "");
+    assert.equal(calls.length, callsBefore);
+
+    for (const after of [undefined, "", "8.2", "9.1"]) {
+      const response = await poll(after);
+      assert.equal(response.status, 200, String(after));
+      assert.equal(response.headers.get("x-activity-version"), "9.2", String(after));
+    }
+
+    const live = seed.sqlite.prepare("SELECT id FROM holds WHERE variant_id = ?").get("gid://shopify/ProductVariant/555") as { id: string };
+    seed.event(live.id, "created", null, minutes(0));
+    const changed = await poll(version);
+    assert.equal(changed.status, 200);
+    assert.equal(changed.headers.get("x-activity-version"), "10.2");
+    assert.match(await changed.text(), /Reserved &quot;Live One&quot;\./);
+    assert.equal((await poll("10.2")).status, 204);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("a hold running out changes the version on its own", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    mockStore({ "555": "Live One" });
+    const { ctx, flush } = makeCtx();
+    const { version, poll } = await openPage(seed, ctx);
+    const response = await atTime(6 * 60_000, () => poll(version));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-activity-version"), "9.1");
+    assert.doesNotMatch(await response.text(), /Live One<\/span><span class="when">/);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("renders the same rows the same way whatever the time", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    mockStore({ "111": "Nature Of Nature", "555": "Live One", "666": "Paying Now" });
+    const { ctx, flush } = makeCtx();
+    const { poll } = await openPage(seed, ctx);
+    const first = await (await poll()).text();
+    const later = await atTime(2 * 60_000, async () => (await poll()).text());
+    assert.match(first, /Live One/);
+    assert.equal(later, first);
     await flush();
     seed.sqlite.close();
   });
