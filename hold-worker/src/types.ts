@@ -38,6 +38,7 @@ export type Hold = {
 };
 
 export type ActivityRow = {
+  id: number;
   event_type: string;
   details: string | null;
   created_at: string;

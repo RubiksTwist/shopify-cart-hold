@@ -134,13 +134,21 @@ export async function findHeldNow(env: WorkerEnv, timestamp: string): Promise<He
 // Newest events first, archived holds included.
 export async function findRecentActivity(env: WorkerEnv, limit: number): Promise<ActivityRow[]> {
   const rows = await env.DB.prepare(
-    `SELECT e.event_type, e.details, e.created_at, h.variant_id, h.session_hash, h.draft_order_name, h.checkout_started_at
+    `SELECT e.id, e.event_type, e.details, e.created_at, h.variant_id, h.session_hash, h.draft_order_name, h.checkout_started_at
      FROM hold_events AS e JOIN holds AS h ON h.id = e.hold_id
-     ORDER BY e.created_at DESC, e.id DESC LIMIT ?`,
+     ORDER BY e.id DESC LIMIT ?`,
   )
     .bind(limit)
     .all<ActivityRow>();
   return rows.results;
+}
+
+// The id of the event findRecentActivity would list first, or 0 when there is none.
+export async function findLatestEventId(env: WorkerEnv): Promise<number> {
+  const row = await env.DB.prepare(
+    "SELECT e.id FROM hold_events AS e JOIN holds AS h ON h.id = e.hold_id ORDER BY e.id DESC LIMIT 1",
+  ).first<{ id: number }>();
+  return row?.id ?? 0;
 }
 
 export async function draftInCheckoutGrace(env: WorkerEnv, draftOrderId: string, timestamp: string): Promise<boolean> {
