@@ -8,6 +8,19 @@ Fixtures: R is GATE - The Numbers, variant 45065195421915, $23. N is INSTANT - I
 
 ## Latest deployed results
 
+Worker `6372f531-a5ad-4909-a596-c035ba08cfb5` (v1.4.0) is deployed with extension `fusetron-draft-holds-test-28` (unchanged), on 2026-11-25. No D1 migration. It adds the reservation activity page that the app shows in Shopify admin. No cart, reservation, or checkout case in this matrix changes.
+
+- **Served code:** before the deploy, the live Worker was byte-identical to a build of tag `v1.3.0`. After it, the live Worker is byte-identical to a build of tag `v1.4.0`.
+- **Storefront path** (`2026-11-25T22-24-01Z-service-guards`, `2026-11-25T22-24-05Z-product-page`): both read-only journeys passed on `6372f531`. Proxy availability answered 200, and unsigned or forged requests got 401. Storefront requests pass through the refactored `validAppProxyRequest`.
+- **Admin page gate:** an unsigned `GET /`, and a launch with a forged `hmac`, got the status card with no activity. `GET /admin/activity` with no token or a forged token got 401.
+- **Real admin launch** (2026-11-25T22:26:55Z, from `wrangler tail`): the store owner opened the app in Shopify admin. Shopify sent `admin_theme`, `embedded`, `hmac`, `host`, `id_token`, `locale`, `session`, `shop` and `timestamp`. The launch answered 200, and the page's next two refreshes answered 204, which only a verified launch produces. No warning or exception was logged. The launch used 10 ms of CPU and the refreshes 3 ms and 2 ms, one sample each.
+- **Before deploy**, headless Chrome ran the page against the Worker's code with a copy of the live event log and a mocked Shopify: 20/20 checks passed. The refactored `validAppProxyRequest` agreed with the one on `main` on 15/15 cases, and `validAdminLaunchRequest` agreed with `@shopify/shopify-api` 13.1.0 on 8/8 launch cases.
+- **Not run:** the hold journeys, which need `--live-hold` approval. The release changes no reservation logic.
+
+Tests: 83 Worker and 8 storefront.
+
+### Previous: extension `test-28` (v1.3.0) + Worker `91d88377`
+
 Extension `fusetron-draft-holds-test-28` (v1.3.0) is deployed with Worker `91d88377-a8b7-44a7-9e7a-6633967e37f7` (unchanged), on 2026-11-24. It fixes C25: an `on-hold` record added from the Quick View popup now gets a reservation.
 
 - **Served code:** `cart-hold.js` and `cart-hold-core.js` on the CDN are byte-identical to tag `v1.3.0`. The product page renders `data-product-tags` as `["on-hold"]`.
