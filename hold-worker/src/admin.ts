@@ -297,7 +297,7 @@ const STYLE = `
   .held .title { font-weight: 600; }
   .held .when { color: #8a5a00; }
   .held .who { flex-basis: 100%; }
-  .feed li { display: grid; grid-template-columns: 4.75rem 5.5rem 1fr; gap: 0.75rem; align-items: baseline; }
+  .feed li { display: grid; grid-template-columns: 6.75rem 5.5rem 1fr; gap: 0.75rem; align-items: baseline; }
   .feed time { color: #6e6a62; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .text { display: flex; flex-direction: column; }
   .who { color: #6e6a62; font-size: 0.85rem; }
@@ -312,7 +312,8 @@ const STYLE = `
   .notice { background: #fbf0d9; border: 1px solid #f0dcae; padding: 0.5rem 0.75rem; }
   @media (max-width: 32rem) {
     body { margin: 1rem; }
-    .feed li { grid-template-columns: 4.75rem 1fr; }
+    .feed li { grid-template-columns: 6.75rem 1fr; }
+    .feed .badge { justify-self: start; }
     .feed .text { grid-column: 1 / -1; }
   }
 `;
