@@ -48,15 +48,44 @@ function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   return difference === 0;
 }
 
+// Constant-time, so a caller cannot learn a signature one character at a time.
+export function equalText(left: string, right: string): boolean {
+  return equalBytes(new TextEncoder().encode(left), new TextEncoder().encode(right));
+}
+
+export function appSecret(env: WorkerEnv): string | undefined {
+  return env.SHOPIFY_API_SECRET || env.SHOPIFY_CLIENT_SECRET;
+}
+
+const toHex = (bytes: Uint8Array) => [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+async function hmacSha256(secret: string, message: string): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message)));
+}
+
+export async function hmacHex(secret: string, message: string): Promise<string> {
+  return toHex(await hmacSha256(secret, message));
+}
+
+// Shopify signed this request for our shop within the last 5 minutes.
+function freshFromShop(params: URLSearchParams, env: WorkerEnv): boolean {
+  if (params.get("shop") !== env.SHOPIFY_STORE_DOMAIN) return false;
+  const timestamp = Number(params.get("timestamp"));
+  return Number.isFinite(timestamp) && Math.abs(Date.now() - timestamp * 1000) <= 5 * 60 * 1000;
+}
+
 export async function validAppProxyRequest(request: Request, env: WorkerEnv): Promise<boolean> {
   const url = new URL(request.url);
   const signature = url.searchParams.get("signature");
-  const sharedSecret = env.SHOPIFY_API_SECRET || env.SHOPIFY_CLIENT_SECRET;
-  if (!signature || !sharedSecret) return false;
-  if (url.searchParams.get("shop") !== env.SHOPIFY_STORE_DOMAIN) return false;
-
-  const timestamp = Number(url.searchParams.get("timestamp"));
-  if (!Number.isFinite(timestamp) || Math.abs(Date.now() - timestamp * 1000) > 5 * 60 * 1000) return false;
+  const sharedSecret = appSecret(env);
+  if (!signature || !sharedSecret || !freshFromShop(url.searchParams, env)) return false;
 
   const grouped = new Map<string, string[]>();
   for (const [key, value] of url.searchParams) {
@@ -67,37 +96,19 @@ export async function validAppProxyRequest(request: Request, env: WorkerEnv): Pr
     .map(([key, values]) => `${key}=${values.join(",")}`)
     .sort()
     .join("");
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(sharedSecret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message)));
-  const supplied = new Uint8Array(signature.match(/.{1,2}/g)?.map((byte) => Number.parseInt(byte, 16)) ?? []);
-  return equalBytes(digest, supplied);
+  return equalText(await hmacHex(sharedSecret, message), signature.toLowerCase());
 }
 
 export async function sha256(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
 }
 
 export async function validWebhookRequest(request: Request, rawBody: string, env: WorkerEnv): Promise<boolean> {
   const hmacHeader = request.headers.get("x-shopify-hmac-sha256")?.trim();
-  const sharedSecret = env.SHOPIFY_API_SECRET || env.SHOPIFY_CLIENT_SECRET;
+  const sharedSecret = appSecret(env);
   if (!hmacHeader || !sharedSecret) return false;
 
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(sharedSecret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(rawBody)));
+  const digest = await hmacSha256(sharedSecret, rawBody);
   let supplied: Uint8Array;
   try {
     const binary = atob(hmacHeader);
