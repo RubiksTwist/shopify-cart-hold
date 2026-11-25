@@ -2,6 +2,15 @@
 
 Each version is a Git tag on `main` and matches exactly one deployment of the hold Worker and the theme extension. See [RELEASING.md](RELEASING.md) for how a version is cut and deployed. This file replaces the Shopify app template's changelog. For the template's history, see the upstream template repository.
 
+## v1.4.0 — unreleased
+
+Deployed: not yet. Worker `<deployment id>` (`fusetron-hold-test`). Theme extension unchanged: `fusetron-draft-holds-test-28`. No D1 migration.
+
+- **Reservation activity in the Shopify admin.** Opening the app in Shopify admin used to show only a static status card. It now lists the records held right now, with the time each has left, and the newest 200 reservation events in plain English, such as `Reserved "Record Title"`, `Went to checkout with 3 reserved records` and `"Record Title" went back on sale — the 10-minute timer ran out`. Events are grouped by day in the store's timezone, and each names its shopper (`Shopper 3609`) and Draft Order. The list refreshes every 15 seconds while the tab is visible.
+- The page shows activity only when Shopify admin opened it: the Worker checks the launch request's `hmac`, shop and timestamp. A direct visit to the Worker's URL shows the old status text and "Open this app from your Shopify admin to see reservation activity."
+- New Worker route `GET /admin/activity?token=…` serves the refreshed list. The token comes with the page and lasts 8 hours. After that the page says "Reopen the app from your Shopify admin to keep this updating."
+- If Shopify doesn't answer, the page still loads. It names records by number and shows times in UTC.
+
 ## v1.3.0 — 2026-11-24
 
 Deployed: theme extension `fusetron-draft-holds-test-28`, 2026-11-24. Worker unchanged: `91d88377-a8b7-44a7-9e7a-6633967e37f7`. An earlier, never-released app version tagged `v1.3.0` was built from the same commit; see `RELEASING.md` for why it could not be released.
