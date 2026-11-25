@@ -202,7 +202,8 @@ async function loadActivity(env: WorkerEnv, heldRows: HeldRow[]) {
       entries: rows.map((row) => activityEntry(row, titles)),
       timeZone,
     }),
-    version: activityVersion(rows[0]?.id ?? 0, heldRows.length),
+    // A page drawn without Shopify's answer is never current, so the next refresh asks again.
+    version: timeZone ? activityVersion(rows[0]?.id ?? 0, heldRows.length) : "",
     timeZone,
   };
 }
@@ -270,9 +271,9 @@ function renderActivity({ held, entries, timeZone }: Snapshot): string {
 
   const fallback = timeZone
     ? ""
-    : `<p class="updated">${escapeHtml("Shopify didn't answer, so records show by number and times are in UTC.")}</p>`;
+    : `<p class="notice">${escapeHtml("Shopify didn't answer, so records show by number and times are in UTC.")}</p>`;
 
-  return `<section><h2>Held right now</h2>${heldList}</section><section><h2>Recent activity</h2>${feed}</section>${fallback}`;
+  return `${fallback}<section><h2>Held right now</h2>${heldList}</section><section><h2>Recent activity</h2>${feed}</section>`;
 }
 
 const STYLE = `
@@ -299,8 +300,7 @@ const STYLE = `
   .kind-expired .badge { background: #fbf0d9; color: #7a5200; }
   .kind-sold .badge { background: #e1f3e6; color: #1e6b34; }
   .kind-failed .badge, .kind-problem .badge { background: #fbe4e2; color: #9b1c12; }
-  .empty, .updated { color: #6e6a62; }
-  .updated { font-size: 0.85rem; margin-top: 1.5rem; }
+  .empty, #checked { color: #6e6a62; }
   .notice { background: #fbf0d9; border: 1px solid #f0dcae; padding: 0.5rem 0.75rem; }
   @media (max-width: 32rem) {
     body { margin: 1rem; }
@@ -336,8 +336,15 @@ const REFRESH_SCRIPT = `
   let stopped = false;
   function show(message) { notice.textContent = message; notice.hidden = false; }
   function stamp() {
-    const format = new Intl.DateTimeFormat("en-US", { timeZone: timeZone || "UTC", hour: "numeric", minute: "2-digit", second: "2-digit" });
-    checked.textContent = "Last checked " + format.format(new Date()) + (timeZone ? "" : " UTC");
+    const options = { hour: "numeric", minute: "2-digit", second: "2-digit" };
+    let time;
+    try {
+      time = new Intl.DateTimeFormat("en-US", { ...options, timeZone: timeZone || "UTC" }).format(new Date()) + (timeZone ? "" : " UTC");
+    } catch {
+      // This browser does not know the store's time zone: show the viewer's own time.
+      time = new Intl.DateTimeFormat("en-US", options).format(new Date());
+    }
+    checked.textContent = "Last checked " + time + ".";
   }
   async function refresh() {
     if (stopped || document.hidden) return;
@@ -402,12 +409,11 @@ export async function adminHome(url: URL, env: WorkerEnv): Promise<Response> {
   return html(
     page(`    <main>
       <h1>Reservation activity</h1>
-      <p>What shoppers did with on-hold records at <code>${escapeHtml(env.SHOPIFY_STORE_DOMAIN)}</code>. This page checks for new activity every ${REFRESH_MS / 1000} seconds.</p>
+      <p>What shoppers did with on-hold records at <code>${escapeHtml(env.SHOPIFY_STORE_DOMAIN)}</code>. This page checks for new activity every ${REFRESH_MS / 1000} seconds. <span id="checked"></span></p>
       <p id="notice" class="notice" role="status" hidden></p>
       <div id="activity" data-token="${escapeHtml(token)}" data-version="${escapeHtml(activity.version)}" data-time-zone="${escapeHtml(
         activity.timeZone ?? "",
       )}">${activity.fragment}</div>
-      <p id="checked" class="updated"></p>
     </main>
     <script>${REFRESH_SCRIPT}</script>`),
   );

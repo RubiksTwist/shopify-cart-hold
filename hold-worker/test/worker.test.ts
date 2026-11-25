@@ -2211,8 +2211,7 @@ describe("admin activity page", () => {
     assert.match(html, /data-token="\d+\.[0-9a-f]{64}"/);
     assert.match(html, /data-version="9\.2"/);
     assert.match(html, /data-time-zone="America\/Toronto"/);
-    assert.match(html, /<p id="checked" class="updated"><\/p>/);
-    assert.match(html, /checks for new activity every 15 seconds/);
+    assert.match(html, /checks for new activity every 15 seconds\. <span id="checked"><\/span>/);
     assert.equal(calls.filter((call) => call.query).length, 1);
     await flush();
     seed.sqlite.close();
@@ -2279,22 +2278,31 @@ describe("admin activity page", () => {
     seed.sqlite.close();
   });
 
-  it("still renders when Shopify cannot name the records, using record numbers and UTC", async () => {
+  it("still renders when Shopify cannot name the records, using record numbers and UTC, and asks again on the next refresh", async () => {
     const seed = setup();
     seedTypicalDay(seed);
     installShopifyFetchMock(() => ({ errors: [{ message: "Throttled" }] }));
     const { ctx, flush } = makeCtx();
-    const { html, poll } = await openPage(seed, ctx);
+    const { html, version, poll } = await openPage(seed, ctx);
     assert.match(html, /Reserved &quot;Record 111&quot;\./);
     assert.match(html, /Went to checkout with 3 reserved records\./);
     assert.match(html, /<time datetime="[^"]+">\d{1,2}:\d{2}\s[AP]M UTC<\/time>/);
     assert.match(html, /Reserved until \d{1,2}:\d{2}\s[AP]M UTC</);
-    assert.match(html, /<p class="updated">Shopify didn&#39;t answer, so records show by number and times are in UTC\.<\/p>/);
+    assert.match(html, /<p class="notice">Shopify didn&#39;t answer, so records show by number and times are in UTC\.<\/p><section>/);
     assert.match(html, /data-time-zone=""/);
-    const response = await poll();
+    assert.equal(version, "");
+    const response = await poll(version);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("x-activity-time-zone"), "");
+    assert.equal(response.headers.get("x-activity-version"), "");
     assert.match(await response.text(), /Shopify didn&#39;t answer/);
+
+    mockStore({ "111": "Nature Of Nature" });
+    const recovered = await poll(version);
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.headers.get("x-activity-version"), "9.2");
+    assert.equal(recovered.headers.get("x-activity-time-zone"), "America/Toronto");
+    assert.match(await recovered.text(), /Reserved &quot;Nature Of Nature&quot;\./);
     await flush();
     seed.sqlite.close();
   });

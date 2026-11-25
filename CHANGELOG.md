@@ -10,7 +10,7 @@ Deployed: not yet. Worker `<deployment id>` (`fusetron-hold-test`). Theme extens
 - The page checks for new activity every 15 seconds while the tab is visible, and loads the full list only when something changed. It shows when it last checked.
 - The page shows activity only when Shopify admin opened it: the Worker checks the launch request's `hmac`, shop and timestamp. A direct visit to the Worker's URL shows the old status text and "Open this app from your Shopify admin to see reservation activity."
 - New Worker route `GET /admin/activity?token=…&after=…` serves the refreshed list, or `204 No Content` when nothing changed since the version in `after`. The token comes with the page and lasts 8 hours. After that the page says "Reopen the app from your Shopify admin to keep this updating."
-- If Shopify doesn't answer, the page still loads. It names records by number and shows times in UTC.
+- If Shopify doesn't answer, the page still loads. It names records by number, shows times in UTC, and asks Shopify again at every check until it answers.
 
 ## v1.3.0 — 2026-11-24
 
