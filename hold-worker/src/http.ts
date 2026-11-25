@@ -48,15 +48,44 @@ function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   return difference === 0;
 }
 
+export function timingSafeEqualText(left: string, right: string): boolean {
+  return equalBytes(new TextEncoder().encode(left), new TextEncoder().encode(right));
+}
+
+export function appSecret(env: WorkerEnv): string | undefined {
+  return env.SHOPIFY_API_SECRET || env.SHOPIFY_CLIENT_SECRET;
+}
+
+const toHex = (bytes: Uint8Array) => [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+async function hmacSha256(secret: string, message: string): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message)));
+}
+
+export async function hmacHex(secret: string, message: string): Promise<string> {
+  return toHex(await hmacSha256(secret, message));
+}
+
+const SIGNATURE_MAX_AGE_MS = 5 * 60 * 1000;
+
+function freshFromShop(params: URLSearchParams, env: WorkerEnv): boolean {
+  if (params.get("shop") !== env.SHOPIFY_STORE_DOMAIN) return false;
+  const timestamp = Number(params.get("timestamp"));
+  return Number.isFinite(timestamp) && Math.abs(Date.now() - timestamp * 1000) <= SIGNATURE_MAX_AGE_MS;
+}
+
 export async function validAppProxyRequest(request: Request, env: WorkerEnv): Promise<boolean> {
   const url = new URL(request.url);
   const signature = url.searchParams.get("signature");
-  const sharedSecret = env.SHOPIFY_API_SECRET || env.SHOPIFY_CLIENT_SECRET;
-  if (!signature || !sharedSecret) return false;
-  if (url.searchParams.get("shop") !== env.SHOPIFY_STORE_DOMAIN) return false;
-
-  const timestamp = Number(url.searchParams.get("timestamp"));
-  if (!Number.isFinite(timestamp) || Math.abs(Date.now() - timestamp * 1000) > 5 * 60 * 1000) return false;
+  const sharedSecret = appSecret(env);
+  if (!signature || !sharedSecret || !freshFromShop(url.searchParams, env)) return false;
 
   const grouped = new Map<string, string[]>();
   for (const [key, value] of url.searchParams) {
@@ -67,37 +96,33 @@ export async function validAppProxyRequest(request: Request, env: WorkerEnv): Pr
     .map(([key, values]) => `${key}=${values.join(",")}`)
     .sort()
     .join("");
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(sharedSecret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message)));
-  const supplied = new Uint8Array(signature.match(/.{1,2}/g)?.map((byte) => Number.parseInt(byte, 16)) ?? []);
-  return equalBytes(digest, supplied);
+  return timingSafeEqualText(await hmacHex(sharedSecret, message), signature.toLowerCase());
+}
+
+// Shopify admin opens the embedded app with every query parameter but `hmac` signed:
+// sorted by key, joined as key=value with &, HMAC-SHA256 hex with the app secret.
+export async function validAdminLaunchRequest(url: URL, env: WorkerEnv): Promise<boolean> {
+  const hmac = url.searchParams.get("hmac");
+  const secret = appSecret(env);
+  if (!hmac || !secret || !freshFromShop(url.searchParams, env)) return false;
+  const message = [...url.searchParams]
+    .filter(([key]) => key !== "hmac")
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([key, value]) => `${key}=${value}`)
+    .join("&");
+  return timingSafeEqualText(await hmacHex(secret, message), hmac.toLowerCase());
 }
 
 export async function sha256(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
 }
 
 export async function validWebhookRequest(request: Request, rawBody: string, env: WorkerEnv): Promise<boolean> {
   const hmacHeader = request.headers.get("x-shopify-hmac-sha256")?.trim();
-  const sharedSecret = env.SHOPIFY_API_SECRET || env.SHOPIFY_CLIENT_SECRET;
+  const sharedSecret = appSecret(env);
   if (!hmacHeader || !sharedSecret) return false;
 
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(sharedSecret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(rawBody)));
+  const digest = await hmacSha256(sharedSecret, rawBody);
   let supplied: Uint8Array;
   try {
     const binary = atob(hmacHeader);

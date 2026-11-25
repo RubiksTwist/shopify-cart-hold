@@ -21,6 +21,15 @@ export type HoldStatus =
 
 export type ResolvableHoldStatus = "released" | "expired" | "completed";
 
+export type HoldEventType =
+  | ResolvableHoldStatus
+  | "created"
+  | "checkout_prepared"
+  | "release_pending"
+  | "failed"
+  | "orphan_draft_deleted"
+  | "orphan_draft_cleanup_failed";
+
 export type ShopifyAccessToken = { value: string; expiresAt: number };
 
 export type Hold = {
@@ -35,6 +44,25 @@ export type Hold = {
   expires_at: string | null;
   released_at: string | null;
   last_error: string | null;
+};
+
+export type ActivityRow = {
+  id: number;
+  event_type: string;
+  details: string | null;
+  created_at: string;
+  variant_id: string;
+  session_hash: string;
+  draft_order_name: string | null;
+  checkout_started_at: string | null;
+};
+
+export type HeldRow = {
+  variant_id: string;
+  session_hash: string;
+  draft_order_name: string | null;
+  expires_at: string;
+  draft_checkout_deadline: string | null;
 };
 
 export type PublicHold = {
