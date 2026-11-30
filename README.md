@@ -2,7 +2,11 @@
 
 A Shopify app that reserves a rare item for 10 minutes once a shopper adds it to the cart. While the hold lasts, nobody else can buy that copy, and the cart drawer shows the shopper a countdown.
 
-I built it at the request of [Fusetron Sound](https://www.fusetronsound.com), a record store that sells one-off copies. It runs on their storefront today.
+I built it at the request of Fusetron Sound, a record store that sells one-off copies. It runs on their storefront today.
+
+![The cart drawer on Fusetron's live store. A CD held for the shopper shows "Reserved for 10:00 minutes" and a "Release reservation" link, below an ordinary LP line.](docs/images/live-cart-drawer.png)
+
+*The live store's cart drawer on 2026-11-22. The held CD has its own line and timer. The LP is an ordinary cart line.*
 
 ## Why a normal Shopify cart is not enough
 
