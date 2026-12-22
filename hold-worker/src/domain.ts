@@ -25,6 +25,8 @@ export const SESSION_LOCK_WAIT_MS = 4 * 1000;
 export const SESSION_LOCK_LEASE_MS = 60 * 1000;
 export const SHOPIFY_FETCH_TIMEOUT_MS = 6 * 1000;
 export const READY_POLL_BUDGET_MS = 10 * 1000;
+// How long a request waits for a Shopify token another request is fetching.
+export const SHARED_TOKEN_WAIT_MS = 2 * 1000;
 // A 'creating' hold whose request never finished (the invocation was cut off) is
 // abandoned after this long. Every other Add of the record waits on it until
 // then, so keep it short; activateHold refuses a row cleanup already failed, so

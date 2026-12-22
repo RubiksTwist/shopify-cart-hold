@@ -2,12 +2,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
 import worker from "../src/index.ts";
 import {
   CHECKOUT_GRACE_MS,
   READY_POLL_BUDGET_MS,
   SESSION_LOCK_LEASE_MS,
+  SHARED_TOKEN_WAIT_MS,
   SHOPIFY_FETCH_TIMEOUT_MS,
   SHOPIFY_RESERVE_GRACE_MS,
 } from "../src/domain.ts";
@@ -1656,6 +1657,50 @@ describe("hold lifecycle races", () => {
     );
     assert.deepEqual(statuses, { "cut-off": "failed", "in-flight": "creating" });
     sqlite.close();
+  });
+});
+
+describe("Shopify access token", () => {
+  // A fresh copy of the module has no token yet, like a Worker that just started.
+  let copies = 0;
+  const coldShopify = async (): Promise<typeof import("../src/shopify.ts")> => import(`../src/shopify.ts?cold=${++copies}`);
+  const tokenResponse = () => Response.json({ access_token: "shpat_test_token", expires_in: 86400 });
+  const installTokenMock = (requestToken: (attempt: number) => Promise<Response>) => {
+    const seen = { tokenRequests: 0 };
+    globalThis.fetch = (async (input: RequestInfo | URL) =>
+      String(input).endsWith("/admin/oauth/access_token") ? requestToken(++seen.tokenRequests) : Response.json({ data: {} })) as typeof fetch;
+    return seen;
+  };
+  const env = makeEnv({} as D1Database) as any;
+
+  afterEach(() => mock.timers.reset());
+
+  it("a visitor who leaves during the token request does not hold up the visitors after them", { timeout: 5_000 }, async () => {
+    const { shopifyGraphql } = await coldShopify();
+    // Cloudflare drops the first visitor's request when they leave, so it never settles.
+    const seen = installTokenMock((attempt) => (attempt === 1 ? new Promise(() => {}) : Promise.resolve(tokenResponse())));
+    mock.timers.enable({ apis: ["setTimeout"] });
+    void shopifyGraphql(env, "query A", {});
+    const next = shopifyGraphql(env, "query B", {});
+    mock.timers.tick(SHARED_TOKEN_WAIT_MS);
+    assert.deepEqual(await next, { data: {} });
+    assert.deepEqual(await shopifyGraphql(env, "query C", {}), { data: {} });
+    assert.equal(seen.tokenRequests, 2);
+  });
+
+  it("visitors who arrive together share one token request", async () => {
+    const { shopifyGraphql } = await coldShopify();
+    const seen = installTokenMock(async () => tokenResponse());
+    await Promise.all(Array.from({ length: 5 }, () => shopifyGraphql(env, "query", {})));
+    assert.equal(seen.tokenRequests, 1);
+  });
+
+  it("a failed token request is retried by the visitor who was waiting on it", async () => {
+    const { shopifyGraphql } = await coldShopify();
+    const seen = installTokenMock(async (attempt) => (attempt === 1 ? new Response("busy", { status: 503 }) : tokenResponse()));
+    const [first, second] = await Promise.allSettled([shopifyGraphql(env, "query A", {}), shopifyGraphql(env, "query B", {})]);
+    assert.deepEqual([first.status, second.status], ["rejected", "fulfilled"]);
+    assert.equal(seen.tokenRequests, 2);
   });
 });
 
