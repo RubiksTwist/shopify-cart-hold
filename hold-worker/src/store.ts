@@ -48,6 +48,17 @@ export async function findActiveHoldsBySessionHash(env: WorkerEnv, sessionHash: 
   return rows.results;
 }
 
+// The shopper's Draft Orders that still reserve stock, including one kept past its
+// deadline because its checkout started.
+export async function findOpenDraftOrderIdsBySessionHash(env: WorkerEnv, sessionHash: string): Promise<string[]> {
+  const rows = await env.DB.prepare(
+    "SELECT DISTINCT draft_order_id FROM holds WHERE session_hash = ? AND status IN ('active', 'expired', 'release_requested') AND released_at IS NULL AND draft_order_id IS NOT NULL",
+  )
+    .bind(sessionHash)
+    .all<{ draft_order_id: string }>();
+  return rows.results.map((row) => row.draft_order_id);
+}
+
 export async function findOwnedHold(env: WorkerEnv, holdId: string, sessionToken: string): Promise<Hold | null> {
   const sessionHash = await sha256(sessionToken);
   return env.DB.prepare(`SELECT ${HOLD_COLUMNS} FROM holds WHERE id = ? AND session_hash = ?`)

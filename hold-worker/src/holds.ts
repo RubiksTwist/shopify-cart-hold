@@ -15,7 +15,9 @@ import {
   completeDraftOrder,
   createDraftOrder,
   deleteDraftOrder,
+  fetchDraftLines,
   fetchDraftOrder,
+  fetchStock,
   fetchVariantForEligibility,
   findOpenDraftOrderIdsByTag,
   holdDraftTag,
@@ -33,6 +35,7 @@ import {
   findHoldByIdempotencyKey,
   findHoldsByDraftOrderId,
   findLiveHoldBySessionVariant,
+  findOpenDraftOrderIdsBySessionHash,
   findReleaseRequestedHolds,
   findStaleCreatingHolds,
   insertCreatingHold,
@@ -276,6 +279,11 @@ async function prepareCheckoutOnDraft(request: Request, hold: Hold, env: WorkerE
   }
 
   try {
+    const ordinaryItems = lineItems.filter((line) => !heldVariantIds.includes(line.variantId));
+    const missing = await outOfStockTitles(env, hold.session_hash, ordinaryItems);
+    if (missing.length) {
+      return jsonResponse({ error: `Not enough left in stock: ${missing.join(", ")}. Please update your cart and try again.` }, 409, origin);
+    }
     const updated = await updateDraftOrder(env, hold.draft_order_id, lineItems, hold.expires_at, input.note ?? undefined);
     const readyDraft = await waitForDraftOrderReady(env, updated);
     if (!readyDraft?.invoiceUrl) {
@@ -300,6 +308,26 @@ async function prepareCheckoutOnDraft(request: Request, hold: Hold, env: WorkerE
     await recordHoldError(env, hold.id, message);
     return jsonResponse({ error: "Shopify could not prepare secure checkout. Please try again." }, 502, origin);
   }
+}
+
+// The items Shopify can't cover, by title. Shopify lets a Draft Order reserve more
+// than is in stock, so without this checkout would sell a copy another shopper holds.
+async function outOfStockTitles(env: WorkerEnv, sessionHash: string, items: NormalizedCartLine[]): Promise<string[]> {
+  if (!items.length) return [];
+  const stock = await fetchStock(env, items.map((item) => item.variantId));
+  const available = (variantId: string) => stock.get(variantId)?.available ?? 0;
+  const short = items.filter((item) => available(item.variantId) < item.quantity);
+  if (!short.length) return [];
+
+  // The missing copies may be the shopper's own: an earlier click on Checkout
+  // reserved them, on this Draft Order or on one whose checkout ran out of time.
+  const draftOrderIds = await findOpenDraftOrderIdsBySessionHash(env, sessionHash);
+  const own = (await Promise.all(draftOrderIds.map((id) => fetchDraftLines(env, id)))).flat();
+  const reservedByShopper = (variantId: string) =>
+    own.filter((line) => line.variantId === variantId).reduce((total, line) => total + line.quantity, 0);
+  return short
+    .filter((item) => available(item.variantId) + reservedByShopper(item.variantId) < item.quantity)
+    .map((item) => stock.get(item.variantId)?.title ?? "an item that is no longer sold");
 }
 
 export async function handleDraftOrderWebhook(

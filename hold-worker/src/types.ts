@@ -109,6 +109,33 @@ export type DraftOrderNode = {
   ready?: boolean;
 };
 
+export type DraftOrderLinesResponse = {
+  data?: {
+    draftOrder?: {
+      status: string;
+      lineItems: {
+        nodes: Array<{
+          quantity: number;
+          variant: { id: string } | null;
+          customAttributes: Array<{ key: string; value: string | null }>;
+        }>;
+      };
+    } | null;
+  };
+};
+
+export type CheckoutStockResponse = {
+  data?: {
+    nodes?: Array<{
+      id: string;
+      inventoryQuantity: number | null;
+      inventoryPolicy: "DENY" | "CONTINUE";
+      product: { title: string };
+      inventoryItem: { tracked: boolean };
+    } | null>;
+  };
+};
+
 export type DraftOrderResponse = {
   data?: {
     draftOrder?: DraftOrderNode | null;

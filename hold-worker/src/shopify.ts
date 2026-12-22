@@ -1,5 +1,7 @@
 ﻿import type {
   CatalogResponse,
+  CheckoutStockResponse,
+  DraftOrderLinesResponse,
   DraftOrderResponse,
   EligibilityResponse,
   InventoryResponse,
@@ -215,6 +217,64 @@ export async function fetchDraftOrder(env: WorkerEnv, draftOrderId: string) {
     { id: draftOrderId },
   );
   return result.data?.draftOrder ?? null;
+}
+
+// The variants an unpaid Draft Order holds now. Empty when it is paid or gone.
+export async function fetchDraftLines(env: WorkerEnv, draftOrderId: string): Promise<NormalizedCartLine[]> {
+  const result = await shopifyGraphql<DraftOrderLinesResponse>(
+    env,
+    `#graphql
+      query DraftOrderLines($id: ID!) {
+        draftOrder(id: $id) {
+          status
+          lineItems(first: 250) {
+            nodes { quantity variant { id } customAttributes { key value } }
+          }
+        }
+      }
+    `,
+    { id: draftOrderId },
+  );
+  const draft = result.data?.draftOrder;
+  if (!draft || draft.status === "COMPLETED") return [];
+  return draft.lineItems.nodes.flatMap(({ quantity, variant, customAttributes }) => {
+    if (!variant) return [];
+    const attributes = customAttributes.flatMap(({ key, value }) => (value ? [{ key, value }] : []));
+    return [{ variantId: variant.id, quantity, ...(attributes.length ? { customAttributes: attributes } : {}) }];
+  });
+}
+
+// What Shopify can still sell of each variant, by id. Infinity when it sells the
+// variant without stock. inventoryQuantity is one field per variant; reading every
+// location instead could push a large cart over Shopify's cost limit for one query.
+export async function fetchStock(
+  env: WorkerEnv,
+  variantIds: string[],
+): Promise<Map<string, { title: string; available: number }>> {
+  const result = await shopifyGraphql<CheckoutStockResponse>(
+    env,
+    `#graphql
+      query CheckoutStock($ids: [ID!]!) {
+        nodes(ids: $ids) {
+          ... on ProductVariant {
+            id
+            inventoryQuantity
+            inventoryPolicy
+            product { title }
+            inventoryItem { tracked }
+          }
+        }
+      }
+    `,
+    { ids: variantIds },
+  );
+  const stock = new Map<string, { title: string; available: number }>();
+  for (const variant of result.data?.nodes ?? []) {
+    if (!variant) continue;
+    const limited = variant.inventoryItem.tracked && variant.inventoryPolicy === "DENY";
+    stock.set(variant.id, { title: variant.product.title, available: limited ? (variant.inventoryQuantity ?? 0) : Infinity });
+  }
+  return stock;
 }
 
 export async function deleteDraftOrder(env: WorkerEnv, draftOrderId: string): Promise<void> {
