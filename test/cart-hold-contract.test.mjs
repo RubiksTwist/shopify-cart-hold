@@ -96,3 +96,13 @@ test('treats a record as reservable only when it carries the hold tag', () => {
   assert.equal(productIsEligible(null, 'on-hold'), false);
   assert.equal(productIsEligible([''], ''), false);
 });
+
+test('after an order, counts one variant across all of its cart lines', () => {
+  const cart = [
+    { key: 'gift:1', variant_id: 1, quantity: 1 },
+    { key: 'plain:1', variant_id: 1, quantity: 2 },
+  ];
+  const ordered = [{ variantId: 'gid://shopify/ProductVariant/1', quantity: 1 }, { variantId: 'gid://shopify/ProductVariant/1', quantity: 1 }];
+
+  assert.deepEqual(globalThis.FusetronCartHold.cartUpdatesAfterOrder(cart, ordered), { 'gift:1': 0, 'plain:1': 1 });
+});
