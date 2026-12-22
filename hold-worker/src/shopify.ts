@@ -219,8 +219,11 @@ export async function fetchDraftOrder(env: WorkerEnv, draftOrderId: string) {
   return result.data?.draftOrder ?? null;
 }
 
-// The variants an unpaid Draft Order holds now. Empty when it is paid or gone.
-export async function fetchDraftLines(env: WorkerEnv, draftOrderId: string): Promise<NormalizedCartLine[]> {
+// The variants on a Draft Order now. No lines when it is gone.
+export async function fetchDraftLines(
+  env: WorkerEnv,
+  draftOrderId: string,
+): Promise<{ paid: boolean; lines: NormalizedCartLine[] }> {
   const result = await shopifyGraphql<DraftOrderLinesResponse>(
     env,
     `#graphql
@@ -236,12 +239,12 @@ export async function fetchDraftLines(env: WorkerEnv, draftOrderId: string): Pro
     { id: draftOrderId },
   );
   const draft = result.data?.draftOrder;
-  if (!draft || draft.status === "COMPLETED") return [];
-  return draft.lineItems.nodes.flatMap(({ quantity, variant, customAttributes }) => {
+  const lines = (draft?.lineItems.nodes ?? []).flatMap(({ quantity, variant, customAttributes }) => {
     if (!variant) return [];
     const attributes = customAttributes.flatMap(({ key, value }) => (value ? [{ key, value }] : []));
     return [{ variantId: variant.id, quantity, ...(attributes.length ? { customAttributes: attributes } : {}) }];
   });
+  return { paid: draft?.status === "COMPLETED", lines };
 }
 
 // What Shopify can still sell of each variant, by id. Infinity when it sells the

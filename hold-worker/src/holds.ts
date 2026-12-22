@@ -50,7 +50,7 @@ import {
   tryLockSession,
   unlockSession,
 } from "./store.ts";
-import type { CartLineInput, DraftOrderNode, Hold, NormalizedCartLine, ResolvableHoldStatus, WorkerEnv } from "./types.ts";
+import type { CartLineInput, CheckoutOutcome, DraftOrderNode, Hold, NormalizedCartLine, ResolvableHoldStatus, WorkerEnv } from "./types.ts";
 
 const READY_POLL_ATTEMPTS = 8;
 const READY_POLL_DELAY_MS = 300;
@@ -245,6 +245,27 @@ async function reserveOnSessionDraft(
   }
 }
 
+export async function readHold(hold: Hold, env: WorkerEnv, origin?: string): Promise<Response> {
+  try {
+    return jsonResponse({ hold: publicHold(hold), checkout: await checkoutOutcome(env, hold) }, 200, origin);
+  } catch (error) {
+    await recordHoldError(env, hold.id, errorText(error));
+    return jsonResponse({ error: "Your order could not be read yet. Please try again." }, 502, origin);
+  }
+}
+
+// Asks every hold on the Draft Order, because a shopper can release one record and
+// still pay for the others.
+async function checkoutOutcome(env: WorkerEnv, hold: Hold): Promise<CheckoutOutcome> {
+  const holds = hold.draft_order_id ? await findHoldsByDraftOrderId(env, hold.draft_order_id) : [hold];
+  if (hold.draft_order_id && holds.some((candidate) => candidate.status === "completed")) {
+    const { lines } = await fetchDraftLines(env, hold.draft_order_id);
+    return { status: "paid", items: lines.map(({ variantId, quantity }) => ({ variantId, quantity })) };
+  }
+  const open = holds.some((candidate) => ["creating", "active", "release_requested"].includes(candidate.status));
+  return { status: open ? "open" : "closed" };
+}
+
 export async function prepareCheckout(request: Request, hold: Hold, env: WorkerEnv, origin?: string): Promise<Response> {
   return withSessionLock(
     env,
@@ -321,7 +342,8 @@ async function outOfStockTitles(env: WorkerEnv, sessionHash: string, items: Norm
   // The missing copies may be the shopper's own: an earlier click on Checkout
   // reserved them, on this Draft Order or on one whose checkout ran out of time.
   const draftOrderIds = await findOpenDraftOrderIdsBySessionHash(env, sessionHash);
-  const own = (await Promise.all(draftOrderIds.map((id) => fetchDraftLines(env, id)))).flat();
+  const drafts = await Promise.all(draftOrderIds.map((id) => fetchDraftLines(env, id)));
+  const own = drafts.flatMap((draft) => (draft.paid ? [] : draft.lines));
   const reservedByShopper = (variantId: string) =>
     own.filter((line) => line.variantId === variantId).reduce((total, line) => total + line.quantity, 0);
   return short
@@ -571,7 +593,8 @@ async function sharedDraftLines(
   heldVariantIds: string[],
 ): Promise<NormalizedCartLine[]> {
   const records = new Set(await findVariantIdsBySessionHash(env, sessionHash));
-  const cartItems = (await fetchDraftLines(env, draftOrderId)).filter((line) => !records.has(line.variantId));
+  const { lines } = await fetchDraftLines(env, draftOrderId);
+  const cartItems = lines.filter((line) => !records.has(line.variantId));
   return [...heldVariantIds.map((variantId) => ({ variantId, quantity: 1 })), ...cartItems];
 }
 

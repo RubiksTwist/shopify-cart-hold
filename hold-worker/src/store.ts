@@ -60,7 +60,7 @@ export async function findVariantIdsBySessionHash(env: WorkerEnv, sessionHash: s
 // deadline because its checkout started.
 export async function findOpenDraftOrderIdsBySessionHash(env: WorkerEnv, sessionHash: string): Promise<string[]> {
   const rows = await env.DB.prepare(
-    "SELECT DISTINCT draft_order_id FROM holds WHERE session_hash = ? AND status IN ('active', 'expired', 'release_requested') AND released_at IS NULL AND draft_order_id IS NOT NULL",
+    "SELECT DISTINCT draft_order_id FROM holds WHERE session_hash = ? AND status IN ('active', 'release_requested') AND draft_order_id IS NOT NULL",
   )
     .bind(sessionHash)
     .all<{ draft_order_id: string }>();

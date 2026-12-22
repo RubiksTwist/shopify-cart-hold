@@ -81,6 +81,10 @@ export type CartLineInput = {
   key?: string;
   properties?: Record<string, unknown> | null;
 };
+// What became of the Draft Order a hold was on.
+export type CheckoutOutcome =
+  | { status: "open" | "closed" }
+  | { status: "paid"; items: Array<{ variantId: string; quantity: number }> };
 export type NormalizedCartLine = {
   variantId: string;
   quantity: number;
