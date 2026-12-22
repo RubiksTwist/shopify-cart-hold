@@ -12,7 +12,7 @@ import {
   SHOPIFY_FETCH_TIMEOUT_MS,
   SHOPIFY_RESERVE_GRACE_MS,
 } from "../src/domain.ts";
-import { createHold, prepareCheckout } from "../src/holds.ts";
+import { createHold, handleDraftOrderWebhook, prepareCheckout } from "../src/holds.ts";
 import { activateHold, findHoldById } from "../src/store.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dirname, "../migrations");
@@ -2146,13 +2146,15 @@ describe("ordinary cart items on a shared Draft Order", () => {
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("shopper")));
     const sessionHash = [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
     const drafts = new Map<string, { status: string; lines: DraftLine[] }>();
-    const failing = { nextUpdate: false };
+    const failing = { nextUpdate: false, reads: false };
     const available = (id: string) =>
       (onHand[id]?.available ?? 1) - [...drafts.values()].filter((draft) => draft.status === "OPEN").flatMap((draft) => draft.lines)
         .filter((line) => line.variantId === id).reduce((sum, line) => sum + line.quantity, 0);
     const calls = installShopifyFetchMock((query, variables) => {
       const id = String(variables.id);
-      if (query.includes("DraftOrderLines")) return draftLinesResponse(drafts.get(id)?.lines, drafts.get(id)?.status);
+      if (query.includes("DraftOrderLines")) {
+        return failing.reads ? { errors: [{ message: "Injected Shopify outage" }] } : draftLinesResponse(drafts.get(id)?.lines, drafts.get(id)?.status);
+      }
       if (query.includes("CheckoutStock")) return stockResponse(variables.ids as string[], (variant) => ({ ...onHand[variant], available: available(variant) }));
       if (query.includes("productVariant")) {
         return { data: { productVariant: { id, availableForSale: true, product: { tags: ["on-hold"], status: "ACTIVE", tracksInventory: true }, inventoryItem: { inventoryLevels: { nodes: [{ quantities: [{ name: "available", quantity: available(id) }] }] } } } } };
@@ -2170,14 +2172,15 @@ describe("ordinary cart items on a shared Draft Order", () => {
     const send = async (path: string, body?: unknown) => {
       const { ctx, flush } = makeCtx();
       const response = await worker.fetch(new Request(`https://worker.example/holds${path}`, {
-        method: "POST",
+        method: body ? "POST" : "GET",
         headers: { "content-type": "application/json", "x-hold-session": "shopper", "idempotency-key": crypto.randomUUID() },
-        body: JSON.stringify(body ?? {}),
+        ...(body ? { body: JSON.stringify(body) } : {}),
       }), env, ctx);
       await flush();
-      return { status: response.status, body: (await response.json()) as { error?: string; checkoutUrl?: string } };
+      return { status: response.status, body: (await response.json()) as { error?: string; checkoutUrl?: string; checkout?: unknown } };
     };
     return {
+      db,
       sqlite,
       drafts,
       failing,
@@ -2191,10 +2194,16 @@ describe("ordinary cart items on a shared Draft Order", () => {
         drafts.set(draftId, draft);
         return {
           checkout: (...cartItems: Array<{ variantId: string; quantity: number; properties?: Record<string, string> }>) => send(`/${id}/checkout`, { cartItems }),
-          release: () => send(`/${id}/release`),
+          release: () => send(`/${id}/release`, {}),
+          read: () => send(`/${id}`),
         };
       },
       add: (variantId: string) => send("", { variantId, quantity: 1, sessionToken: "shopper" }),
+      // The shopper pays, and Shopify's webhook tells the Worker.
+      async pay(draftId: string) {
+        drafts.get(draftId)!.status = "COMPLETED";
+        await handleDraftOrderWebhook("update", JSON.stringify({ admin_graphql_api_id: draftId, status: "completed" }), env);
+      },
     };
   }
   const HOLD_1 = "00000000-0000-0000-0000-000000000901";
@@ -2223,14 +2232,50 @@ describe("ordinary cart items on a shared Draft Order", () => {
     store.sqlite.close();
   });
 
-  it("a new reservation can check out the copy the shopper's own timed-out checkout still reserves", async () => {
-    const store = await openStore({ [LP]: { available: 1 } });
-    store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1", { expiresAt: inMinutes(-1), checkoutStartedAt: inMinutes(-5) });
-    store.drafts.get("gid://shopify/DraftOrder/1")!.lines.push({ variantId: LP, quantity: 1 });
-    const hold = store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/2");
-    assert.equal(store.available(LP), 0);
-    assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 200);
-    assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 200);
+  it("a new reservation can check out the copy the shopper's own earlier Draft Order still reserves", async () => {
+    // Its checkout ran out of time, or its release has not reached Shopify yet.
+    for (const status of ["active", "release_requested"]) {
+      const store = await openStore({ [LP]: { available: 1 } });
+      store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1", { expiresAt: inMinutes(-1), checkoutStartedAt: inMinutes(-5) });
+      store.sqlite.prepare("UPDATE holds SET status = ?").run(status);
+      store.drafts.get("gid://shopify/DraftOrder/1")!.lines.push({ variantId: LP, quantity: 1 });
+      const hold = store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/2");
+      assert.equal(store.available(LP), 0);
+      assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 200, status);
+      store.sqlite.close();
+    }
+  });
+
+  it("a hold reports what its paid order contained, also when another record on the order was released", async () => {
+    const store = await openStore({ [LP]: { available: 5 } });
+    const released = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    const paid = store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/1");
+    await released.checkout({ variantId: LP, quantity: 2 });
+    await released.release();
+    assert.deepEqual((await released.read()).body.checkout, { status: "open" });
+    await store.pay("gid://shopify/DraftOrder/1");
+    const checkout = { status: "paid", items: [{ variantId: SECOND_RECORD, quantity: 1 }, { variantId: LP, quantity: 2 }] };
+    assert.deepEqual((await released.read()).body.checkout, checkout);
+    assert.deepEqual((await paid.read()).body.checkout, checkout);
+    store.sqlite.close();
+  });
+
+  it("a hold whose Draft Order ended unpaid reports a closed checkout", async () => {
+    const store = await openStore({});
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    await handleDraftOrderWebhook("delete", JSON.stringify({ admin_graphql_api_id: "gid://shopify/DraftOrder/1" }), makeEnv(store.db) as any);
+    assert.deepEqual((await hold.read()).body.checkout, { status: "closed" });
+    store.sqlite.close();
+  });
+
+  it("a paid order Shopify can't show yet is an error to retry, not an empty order", async () => {
+    const store = await openStore({});
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    await store.pay("gid://shopify/DraftOrder/1");
+    store.failing.reads = true;
+    const { status, body } = await hold.read();
+    assert.equal(status, 502);
+    assert.equal(body.checkout, undefined);
     store.sqlite.close();
   });
 
