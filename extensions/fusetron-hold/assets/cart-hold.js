@@ -145,16 +145,25 @@
     const pendingHoldId = readStorage(pendingCheckoutKey);
     if (!pendingHoldId || !sessionToken()) return;
     try {
-      const body = await request(`/holds/${encodeURIComponent(pendingHoldId)}`);
-      const status = body.hold?.status;
-      if (status === 'completed') {
-        removeStorage(pendingCheckoutKey);
-        await fetch(`${window.Shopify.routes.root}cart/clear.js`, { method: 'POST' });
-        notifyOtherTabs();
-        message('Your order is complete and your cart has been updated.');
-      } else if (status && status !== 'active' && status !== 'creating') {
-        removeStorage(pendingCheckoutKey);
+      const { checkout } = await request(`/holds/${encodeURIComponent(pendingHoldId)}`);
+      if (checkout.status === 'open') return;
+      const paid = checkout.status === 'paid';
+      const updates = paid ? cartContract.cartUpdatesAfterOrder((await getCart()).items, checkout.items) : {};
+      // Several events and tabs get here at once, and taking the order out twice also
+      // takes items added since. The page sends the update without waiting in between,
+      // so one that closes before this check leaves the work to the next page.
+      if (readStorage(pendingCheckoutKey) !== pendingHoldId) return;
+      removeStorage(pendingCheckoutKey);
+      if (!paid) return;
+      if (Object.keys(updates).length) {
+        await fetch(`${window.Shopify.routes.root}cart/update.js`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ updates }),
+        });
       }
+      notifyOtherTabs();
+      message('Your order is complete and your cart has been updated.');
     } catch (error) {
       if (error.status === 404) removeStorage(pendingCheckoutKey);
     }
