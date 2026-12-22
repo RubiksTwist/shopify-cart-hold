@@ -1,5 +1,7 @@
 ﻿import type {
   CatalogResponse,
+  CheckoutStockResponse,
+  DraftOrderLinesResponse,
   DraftOrderResponse,
   EligibilityResponse,
   InventoryResponse,
@@ -8,7 +10,7 @@
   VariantEligibilityNode,
   WorkerEnv,
 } from "./types.ts";
-import { SHOPIFY_FETCH_TIMEOUT_MS, shopifyReserveUntil } from "./domain.ts";
+import { SHARED_TOKEN_WAIT_MS, SHOPIFY_FETCH_TIMEOUT_MS, shopifyReserveUntil } from "./domain.ts";
 
 let cachedShopifyAccessToken: ShopifyAccessToken | undefined;
 let refreshingShopifyAccessToken: Promise<ShopifyAccessToken> | undefined;
@@ -45,16 +47,25 @@ async function shopifyAccessToken(env: WorkerEnv): Promise<string> {
     return cachedShopifyAccessToken.value;
   }
 
-  if (!refreshingShopifyAccessToken) {
-    refreshingShopifyAccessToken = requestOrganizationAccessToken(env);
+  // Cloudflare drops the request that started a refresh when its visitor leaves, and
+  // then the refresh never settles. So wait for it only briefly, on a timer of this
+  // request's own, before fetching a token here.
+  if (refreshingShopifyAccessToken) {
+    const shared = await Promise.race([
+      refreshingShopifyAccessToken.catch(() => undefined),
+      new Promise<undefined>((resolve) => setTimeout(resolve, SHARED_TOKEN_WAIT_MS)),
+    ]);
+    if (shared) return shared.value;
   }
 
+  const refresh = requestOrganizationAccessToken(env);
+  refreshingShopifyAccessToken = refresh;
   try {
-    const token = await refreshingShopifyAccessToken;
+    const token = await refresh;
     cachedShopifyAccessToken = token;
     return token.value;
   } finally {
-    refreshingShopifyAccessToken = undefined;
+    if (refreshingShopifyAccessToken === refresh) refreshingShopifyAccessToken = undefined;
   }
 }
 
@@ -206,6 +217,67 @@ export async function fetchDraftOrder(env: WorkerEnv, draftOrderId: string) {
     { id: draftOrderId },
   );
   return result.data?.draftOrder ?? null;
+}
+
+// The variants on a Draft Order now. No lines when it is gone.
+export async function fetchDraftLines(
+  env: WorkerEnv,
+  draftOrderId: string,
+): Promise<{ paid: boolean; lines: NormalizedCartLine[] }> {
+  const result = await shopifyGraphql<DraftOrderLinesResponse>(
+    env,
+    `#graphql
+      query DraftOrderLines($id: ID!) {
+        draftOrder(id: $id) {
+          status
+          lineItems(first: 250) {
+            nodes { quantity variant { id } customAttributes { key value } }
+          }
+        }
+      }
+    `,
+    { id: draftOrderId },
+  );
+  const draft = result.data?.draftOrder;
+  const lines = (draft?.lineItems.nodes ?? []).flatMap(({ quantity, variant, customAttributes }) => {
+    if (!variant) return [];
+    const attributes = customAttributes.flatMap(({ key, value }) => (value ? [{ key, value }] : []));
+    return [{ variantId: variant.id, quantity, ...(attributes.length ? { customAttributes: attributes } : {}) }];
+  });
+  return { paid: draft?.status === "COMPLETED", lines };
+}
+
+// What Shopify can still sell of each variant, by id. Infinity when it sells the
+// variant without stock. inventoryQuantity is one field per variant; reading every
+// location instead could push a large cart over Shopify's cost limit for one query.
+export async function fetchStock(
+  env: WorkerEnv,
+  variantIds: string[],
+): Promise<Map<string, { title: string; available: number }>> {
+  const result = await shopifyGraphql<CheckoutStockResponse>(
+    env,
+    `#graphql
+      query CheckoutStock($ids: [ID!]!) {
+        nodes(ids: $ids) {
+          ... on ProductVariant {
+            id
+            inventoryQuantity
+            inventoryPolicy
+            product { title }
+            inventoryItem { tracked }
+          }
+        }
+      }
+    `,
+    { ids: variantIds },
+  );
+  const stock = new Map<string, { title: string; available: number }>();
+  for (const variant of result.data?.nodes ?? []) {
+    if (!variant) continue;
+    const limited = variant.inventoryItem.tracked && variant.inventoryPolicy === "DENY";
+    stock.set(variant.id, { title: variant.product.title, available: limited ? (variant.inventoryQuantity ?? 0) : Infinity });
+  }
+  return stock;
 }
 
 export async function deleteDraftOrder(env: WorkerEnv, draftOrderId: string): Promise<void> {

@@ -7,6 +7,7 @@ import {
   createHold,
   handleDraftOrderWebhook,
   prepareCheckout,
+  readHold,
   reconcileAndArchive,
   resolveHold,
 } from "./holds.ts";
@@ -95,7 +96,7 @@ export default {
     if (holdMatch && sessionToken) {
       const hold = await findOwnedHold(env, holdMatch[1], sessionToken);
       if (!hold) return jsonResponse({ error: "Hold not found." }, 404, origin);
-      if (request.method === "GET" && !holdMatch[2]) return jsonResponse({ hold: publicHold(hold) }, 200, origin);
+      if (request.method === "GET" && !holdMatch[2]) return readHold(hold, env, origin);
       if (request.method === "POST" && holdMatch[2] === "checkout") return prepareCheckout(request, hold, env, origin);
       if (request.method === "POST" && holdMatch[2] === "release") return resolveHold(hold, env, "released", origin);
       if (request.method === "POST" && holdMatch[2] === "complete" && demoRoutesEnabled) {

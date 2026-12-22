@@ -48,6 +48,25 @@ export async function findActiveHoldsBySessionHash(env: WorkerEnv, sessionHash: 
   return rows.results;
 }
 
+// Every record this shopper has ever tried to reserve, whatever became of it.
+export async function findVariantIdsBySessionHash(env: WorkerEnv, sessionHash: string): Promise<string[]> {
+  const rows = await env.DB.prepare("SELECT DISTINCT variant_id FROM holds WHERE session_hash = ?")
+    .bind(sessionHash)
+    .all<{ variant_id: string }>();
+  return rows.results.map((row) => row.variant_id);
+}
+
+// The shopper's Draft Orders that still reserve stock, including one kept past its
+// deadline because its checkout started.
+export async function findOpenDraftOrderIdsBySessionHash(env: WorkerEnv, sessionHash: string): Promise<string[]> {
+  const rows = await env.DB.prepare(
+    "SELECT DISTINCT draft_order_id FROM holds WHERE session_hash = ? AND status IN ('active', 'release_requested') AND draft_order_id IS NOT NULL",
+  )
+    .bind(sessionHash)
+    .all<{ draft_order_id: string }>();
+  return rows.results.map((row) => row.draft_order_id);
+}
+
 export async function findOwnedHold(env: WorkerEnv, holdId: string, sessionToken: string): Promise<Hold | null> {
   const sessionHash = await sha256(sessionToken);
   return env.DB.prepare(`SELECT ${HOLD_COLUMNS} FROM holds WHERE id = ? AND session_hash = ?`)

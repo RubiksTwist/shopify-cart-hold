@@ -81,6 +81,10 @@ export type CartLineInput = {
   key?: string;
   properties?: Record<string, unknown> | null;
 };
+// What became of the Draft Order a hold was on.
+export type CheckoutOutcome =
+  | { status: "open" | "closed" }
+  | { status: "paid"; items: Array<{ variantId: string; quantity: number }> };
 export type NormalizedCartLine = {
   variantId: string;
   quantity: number;
@@ -107,6 +111,33 @@ export type DraftOrderNode = {
   reserveInventoryUntil: string | null;
   status: string;
   ready?: boolean;
+};
+
+export type DraftOrderLinesResponse = {
+  data?: {
+    draftOrder?: {
+      status: string;
+      lineItems: {
+        nodes: Array<{
+          quantity: number;
+          variant: { id: string } | null;
+          customAttributes: Array<{ key: string; value: string | null }>;
+        }>;
+      };
+    } | null;
+  };
+};
+
+export type CheckoutStockResponse = {
+  data?: {
+    nodes?: Array<{
+      id: string;
+      inventoryQuantity: number | null;
+      inventoryPolicy: "DENY" | "CONTINUE";
+      product: { title: string };
+      inventoryItem: { tracked: boolean };
+    } | null>;
+  };
 };
 
 export type DraftOrderResponse = {
