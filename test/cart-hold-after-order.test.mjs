@@ -15,8 +15,9 @@ function shopperAfterCheckout({ cart, checkout }) {
 
   // Runs the shipped scripts as one page load. With closeDuring, the shopper leaves
   // while that request is on its way, so the page never sees the answer. cartDelay is
-  // how many milliseconds this page takes to read the cart.
-  shopper.openPage = async ({ closeDuring, cartDelay = 2 } = {}) => {
+  // how many milliseconds this page takes to read the cart. Resolves once the page is
+  // done with the order: it then asks for the shopper's current holds.
+  shopper.openPage = ({ closeDuring, cartDelay = 2 } = {}) => new Promise((finished) => {
     const element = () => ({ classList: { add() {} }, dataset: {}, prepend() {}, setAttribute() {}, querySelector: () => null });
     const root = { dataset: { proxyPath: '/apps/hold-reservation' } };
     const respond = (url, init) => {
@@ -45,6 +46,7 @@ function shopperAfterCheckout({ cart, checkout }) {
       },
       sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
       fetch: async (url, init) => {
+        if (url === closeDuring || url === '/apps/hold-reservation/holds/current') finished();
         if (url === closeDuring) return new Promise(() => {});
         await new Promise((resolve) => setTimeout(resolve, url === '/cart.js' ? cartDelay : 2));
         return respond(url, init);
@@ -56,8 +58,7 @@ function shopperAfterCheckout({ cart, checkout }) {
       setTimeout() {},
     });
     for (const script of scripts) vm.runInContext(script, context);
-    await new Promise((resolve) => setTimeout(resolve, 60));
-  };
+  });
   shopper.follows = () => shopper.storage.get('on-hold:pending-checkout');
   return shopper;
 }
