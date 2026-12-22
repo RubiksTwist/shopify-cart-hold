@@ -1226,7 +1226,10 @@ describe("hold-worker behavior contract", () => {
     );
     assert.equal(release1.status, 200);
     assert.equal(deleteCount, 0);
-    assert.deepEqual(updatedSnapshots[2], [{ variantId: "gid://shopify/ProductVariant/222", quantity: 1 }]);
+    assert.deepEqual(updatedSnapshots[2], [
+      { variantId: "gid://shopify/ProductVariant/222", quantity: 1 },
+      { variantId: "gid://shopify/ProductVariant/333", quantity: 2 },
+    ]);
 
     // Releasing the last hold2 deletes the Draft Order
     const release2 = await worker.fetch(
@@ -2238,6 +2241,43 @@ describe("ordinary cart items on a shared Draft Order", () => {
     store.drafts.set("gid://shopify/DraftOrder/1", { status: "COMPLETED", lines: [{ variantId: LP, quantity: 1 }] });
     const hold = store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/2");
     assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 409);
+    store.sqlite.close();
+  });
+
+  const GIFT_LP = { variantId: LP, quantity: 2, customAttributes: [{ key: "Note", value: "gift" }] };
+
+  it("reserving another record keeps the cart items an earlier Checkout put on the order", async () => {
+    const store = await openStore({ [LP]: { available: 5 } });
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 2, properties: { Note: "gift" } })).status, 200);
+    assert.equal((await store.add(SECOND_RECORD)).status, 201);
+    assert.deepEqual(store.drafts.get("gid://shopify/DraftOrder/1")!.lines, [
+      { variantId: RECORD, quantity: 1 },
+      { variantId: SECOND_RECORD, quantity: 1 },
+      GIFT_LP,
+    ]);
+    store.sqlite.close();
+  });
+
+  it("releasing a record keeps the cart items and drops only that record", async () => {
+    const store = await openStore({ [LP]: { available: 5 } });
+    const first = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/1");
+    assert.equal((await first.checkout({ variantId: LP, quantity: 2, properties: { Note: "gift" } })).status, 200);
+    assert.equal((await first.release()).status, 200);
+    assert.deepEqual(store.drafts.get("gid://shopify/DraftOrder/1")!.lines, [{ variantId: SECOND_RECORD, quantity: 1 }, GIFT_LP]);
+    assert.equal(store.available(RECORD), 1);
+    store.sqlite.close();
+  });
+
+  it("an Add that fails after Shopify applied it frees the record and keeps the cart items", async () => {
+    const store = await openStore({ [LP]: { available: 5 } });
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 2, properties: { Note: "gift" } })).status, 200);
+    store.failing.nextUpdate = true;
+    assert.equal((await store.add(SECOND_RECORD)).status, 502);
+    assert.deepEqual(store.drafts.get("gid://shopify/DraftOrder/1")!.lines, [{ variantId: RECORD, quantity: 1 }, GIFT_LP]);
+    assert.equal(store.available(SECOND_RECORD), 1);
     store.sqlite.close();
   });
 
