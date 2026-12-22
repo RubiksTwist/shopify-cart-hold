@@ -157,11 +157,44 @@ async function signAppProxyUrl(rawUrl: string, secret: string): Promise<string> 
 }
 
 type GraphqlMockHandler = (query: string, variables: Record<string, unknown>) => unknown;
+type DraftLine = { variantId: string; quantity: number; customAttributes?: Array<{ key: string; value: string }> };
+type Stock = { title?: string; available?: number; tracked?: boolean; policy?: "DENY" | "CONTINUE" };
+
+const draftLinesResponse = (lines: DraftLine[] | undefined, status = "OPEN") => ({
+  data: {
+    draftOrder: lines
+      ? { status, lineItems: { nodes: lines.map((line) => ({ quantity: line.quantity, variant: { id: line.variantId }, customAttributes: line.customAttributes ?? [] })) } }
+      : null,
+  },
+});
+const stockResponse = (ids: string[], stockOf: (id: string) => Stock) => ({
+  data: {
+    nodes: ids.map((id) => {
+      const { title = `Item ${id.split("/").pop()}`, available = 25, tracked = true, policy = "DENY" } = stockOf(id);
+      return { id, inventoryQuantity: available, inventoryPolicy: policy, product: { title }, inventoryItem: { tracked } };
+    }),
+  },
+});
 
 const originalFetch = globalThis.fetch;
 
 function installShopifyFetchMock(handler: GraphqlMockHandler) {
   const calls: Array<{ url: string; query?: string; variables?: Record<string, unknown> }> = [];
+  // Answers the two reads every test's Shopify needs: a draft holds the lines last
+  // written to it, and everything is in stock. A test that cares handles them itself.
+  const written = new Map<string, DraftLine[]>();
+  const answer: GraphqlMockHandler = (query, variables) => {
+    try {
+      const result = handler(query, variables);
+      const lines = (variables.input as { lineItems?: DraftLine[] } | undefined)?.lineItems;
+      if (lines && variables.id) written.set(String(variables.id), lines);
+      return result;
+    } catch (error) {
+      if (query.includes("DraftOrderLines")) return draftLinesResponse(written.get(String(variables.id)) ?? []);
+      if (query.includes("CheckoutStock")) return stockResponse(variables.ids as string[], () => ({}));
+      throw error;
+    }
+  };
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (url.endsWith("/admin/oauth/access_token")) {
@@ -174,7 +207,7 @@ function installShopifyFetchMock(handler: GraphqlMockHandler) {
     if (url.includes("/graphql.json")) {
       const body = JSON.parse(String(init?.body ?? "{}")) as { query: string; variables: Record<string, unknown> };
       calls.push({ url, query: body.query, variables: body.variables });
-      const result = handler(body.query, body.variables);
+      const result = answer(body.query, body.variables);
       return new Response(JSON.stringify(result), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -2080,15 +2113,141 @@ describe("shared Draft Order writes and checkout expiry", () => {
   });
 
   it("a request holding the lock finishes inside its lease even when every Shopify call is slow", () => {
-    // One Draft Order write at worst: token refresh, the call, and one 401 retry of both.
-    const write = 4 * SHOPIFY_FETCH_TIMEOUT_MS;
-    // Checkout: a write, then readiness polling until its budget ends, plus one last call.
-    const checkout = write + READY_POLL_BUDGET_MS + SHOPIFY_FETCH_TIMEOUT_MS;
-    // A failed Add on a shared draft: its write, then the rollback write.
-    const failedAdd = 2 * write;
+    const call = SHOPIFY_FETCH_TIMEOUT_MS;
+    // A token lasts a day, so a request fetches one when it starts cold and at most
+    // one more, with one repeated call, if Shopify answers 401.
+    const token = SHARED_TOKEN_WAIT_MS + call;
+    const tokens = token + call + token;
+    // Checkout: stock, the shopper's own drafts (read together) and the write, then
+    // readiness polling until its budget ends, plus one last call.
+    const checkout = tokens + 3 * call + READY_POLL_BUDGET_MS + call;
+    // A failed Add on a shared draft: read and write, then the rollback's read and write.
+    const failedAdd = tokens + 4 * call;
     for (const [name, worst] of Object.entries({ checkout, failedAdd })) {
       assert.ok(worst < SESSION_LOCK_LEASE_MS, `${name}: ${worst} ms must be under the ${SESSION_LOCK_LEASE_MS} ms lease`);
     }
+  });
+});
+
+describe("ordinary cart items on a shared Draft Order", () => {
+  const RECORD = "gid://shopify/ProductVariant/111";
+  const SECOND_RECORD = "gid://shopify/ProductVariant/112";
+  const LP = "gid://shopify/ProductVariant/900";
+  const inMinutes = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+  // One store with one shopper's holds. Every open draft reserves its lines, and
+  // Shopify lets a draft reserve more than there is, so stock can go below zero.
+  async function openStore(onHand: Record<string, Stock>) {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db) as any;
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("shopper")));
+    const sessionHash = [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const drafts = new Map<string, { status: string; lines: DraftLine[] }>();
+    const failing = { nextUpdate: false };
+    const available = (id: string) =>
+      (onHand[id]?.available ?? 1) - [...drafts.values()].filter((draft) => draft.status === "OPEN").flatMap((draft) => draft.lines)
+        .filter((line) => line.variantId === id).reduce((sum, line) => sum + line.quantity, 0);
+    const calls = installShopifyFetchMock((query, variables) => {
+      const id = String(variables.id);
+      if (query.includes("DraftOrderLines")) return draftLinesResponse(drafts.get(id)?.lines, drafts.get(id)?.status);
+      if (query.includes("CheckoutStock")) return stockResponse(variables.ids as string[], (variant) => ({ ...onHand[variant], available: available(variant) }));
+      if (query.includes("productVariant")) {
+        return { data: { productVariant: { id, availableForSale: true, product: { tags: ["on-hold"], status: "ACTIVE", tracksInventory: true }, inventoryItem: { inventoryLevels: { nodes: [{ quantities: [{ name: "available", quantity: available(id) }] }] } } } } };
+      }
+      if (query.includes("draftOrderUpdate")) {
+        drafts.get(id)!.lines = (variables.input as { lineItems: DraftLine[] }).lineItems;
+        if (failing.nextUpdate) {
+          failing.nextUpdate = false;
+          throw new Error("Shopify applied the update, then the connection dropped.");
+        }
+        return { data: { draftOrderUpdate: { draftOrder: { id, invoiceUrl: "https://example/invoice", status: "OPEN", ready: true }, userErrors: [] } } };
+      }
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const send = async (path: string, body?: unknown) => {
+      const { ctx, flush } = makeCtx();
+      const response = await worker.fetch(new Request(`https://worker.example/holds${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-hold-session": "shopper", "idempotency-key": crypto.randomUUID() },
+        body: JSON.stringify(body ?? {}),
+      }), env, ctx);
+      await flush();
+      return { status: response.status, body: (await response.json()) as { error?: string; checkoutUrl?: string } };
+    };
+    return {
+      sqlite,
+      drafts,
+      failing,
+      available,
+      updates: () => calls.filter((call) => call.query?.includes("draftOrderUpdate")).length,
+      hold(id: string, variantId: string, draftId: string, { expiresAt = inMinutes(8), checkoutStartedAt = null as string | null } = {}) {
+        sqlite.prepare("INSERT INTO holds (id, shop_domain, variant_id, draft_order_id, draft_order_name, invoice_url, session_hash, idempotency_key, status, created_at, expires_at, checkout_started_at) VALUES (?, ?, ?, ?, '#D1', 'https://example/invoice', ?, ?, 'active', ?, ?, ?)")
+          .run(id, env.SHOPIFY_STORE_DOMAIN, variantId, draftId, sessionHash, id, new Date().toISOString(), expiresAt, checkoutStartedAt);
+        const draft = drafts.get(draftId) ?? { status: "OPEN", lines: [] };
+        draft.lines.push({ variantId, quantity: 1 });
+        drafts.set(draftId, draft);
+        return {
+          checkout: (...cartItems: Array<{ variantId: string; quantity: number; properties?: Record<string, string> }>) => send(`/${id}/checkout`, { cartItems }),
+          release: () => send(`/${id}/release`),
+        };
+      },
+      add: (variantId: string) => send("", { variantId, quantity: 1, sessionToken: "shopper" }),
+    };
+  }
+  const HOLD_1 = "00000000-0000-0000-0000-000000000901";
+  const HOLD_2 = "00000000-0000-0000-0000-000000000902";
+
+  it("checkout refuses an item whose last copy another shopper has reserved, and names it", async () => {
+    const store = await openStore({ [LP]: { title: "Rare LP", available: 1 } });
+    store.drafts.set("another shopper's draft", { status: "OPEN", lines: [{ variantId: LP, quantity: 1 }] });
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    const { status, body } = await hold.checkout({ variantId: LP, quantity: 1 });
+    assert.equal(status, 409);
+    assert.match(body.error!, /Rare LP/);
+    assert.equal(store.updates(), 0);
+    assert.equal(store.available(LP), 0);
+    assert.equal(store.sqlite.prepare("SELECT status FROM holds WHERE id = ?").get(HOLD_1)?.status, "active");
+    store.sqlite.close();
+  });
+
+  it("a second click on Checkout is not refused for the copy the first click reserved", async () => {
+    const store = await openStore({ [LP]: { available: 1 } });
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 200);
+    assert.equal(store.available(LP), 0);
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 200);
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 2 })).status, 409);
+    store.sqlite.close();
+  });
+
+  it("a new reservation can check out the copy the shopper's own timed-out checkout still reserves", async () => {
+    const store = await openStore({ [LP]: { available: 1 } });
+    store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1", { expiresAt: inMinutes(-1), checkoutStartedAt: inMinutes(-5) });
+    store.drafts.get("gid://shopify/DraftOrder/1")!.lines.push({ variantId: LP, quantity: 1 });
+    const hold = store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/2");
+    assert.equal(store.available(LP), 0);
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 200);
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 200);
+    store.sqlite.close();
+  });
+
+  it("a copy the shopper already paid for does not count as still theirs to check out", async () => {
+    const store = await openStore({ [LP]: { available: 0 } });
+    // Shopify completed this order, and its webhook has not arrived yet.
+    store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    store.drafts.set("gid://shopify/DraftOrder/1", { status: "COMPLETED", lines: [{ variantId: LP, quantity: 1 }] });
+    const hold = store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/2");
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 409);
+    store.sqlite.close();
+  });
+
+  it("items Shopify sells without stock still check out", async () => {
+    const PREORDER = "gid://shopify/ProductVariant/901";
+    const GIFT_CARD = "gid://shopify/ProductVariant/902";
+    const store = await openStore({ [PREORDER]: { available: 0, policy: "CONTINUE" }, [GIFT_CARD]: { available: 0, tracked: false } });
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    assert.equal((await hold.checkout({ variantId: PREORDER, quantity: 2 }, { variantId: GIFT_CARD, quantity: 1 })).status, 200);
+    store.sqlite.close();
   });
 });
 
