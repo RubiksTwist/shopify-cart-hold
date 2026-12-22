@@ -53,7 +53,7 @@ cd ..
 npm run test:cart-hold
 ```
 
-The Worker suite has 83 tests and the storefront suite has 8 (counted at v1.4.0 with the commands above). `.claude/skills/verify-fusetron-hold/` holds Playwright journeys that drive a live store through reserve, release, checkout, and last-copy races.
+The Worker suite has 97 tests and the storefront suite has 14 (counted at v1.5.0 with the commands above). `.claude/skills/verify-fusetron-hold/` holds Playwright journeys that drive a live store through reserve, release, checkout, and last-copy races.
 
 ## Use it on your own store
 

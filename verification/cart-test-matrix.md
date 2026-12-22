@@ -8,6 +8,19 @@ Fixtures: R is GATE - The Numbers, variant 45065195421915, $23. N is INSTANT - I
 
 ## Latest deployed results
 
+Worker `4efddffa-468b-4d6d-831a-4ab0368bd1ef` and extension `fusetron-draft-holds-test-29` (both v1.5.0) are deployed, on 2026-12-22. No D1 migration.
+
+- **Served code:** the uploaded Worker bundle is byte-identical to a build of tag `v1.5.0`. `cart-hold.js` and `cart-hold-core.js` on the CDN are byte-identical to the tag.
+- **Read-only journeys** (`2026-12-22T23-00-10Z-service-guards` on the new Worker, `2026-12-22T23-07-06Z-product-page` on both): all checks passed.
+- **One live reservation** (`2026-12-22T23-00-15Z-mixed-checkout`, new Worker with extension `test-28`): JLIAT was reserved with N in the cart. Shopify's checkout page opened with both items, $48.00. The release answered 200 and the record was available again. Nothing was paid.
+- **One check in that run failed, and the check was wrong.** It expected a refusal for 25 copies of N. Shopify does not track stock for N, so checkout was right to allow them.
+- **After an order** (`2026-12-22T23-07-43Z-after-deploy`): for a released order, the live page forgot the checkout and left the cart alone. With a simulated `paid` answer for 1 copy, it took 1 of 2 copies out of the cart. No real paid order was tested.
+- **Not seen live:** the out-of-stock refusal on a record Shopify tracks, and ordinary items kept on the order when a second record is reserved or released. Both pass in the Worker tests, which mock Shopify.
+
+Tests: 97 Worker and 14 storefront.
+
+### Previous: Worker `6372f531` (v1.4.0) + extension `test-28`
+
 Worker `6372f531-a5ad-4909-a596-c035ba08cfb5` (v1.4.0) is deployed with extension `fusetron-draft-holds-test-28` (unchanged), on 2026-11-25. No D1 migration. It adds the reservation activity page that the app shows in Shopify admin. No cart, reservation, or checkout case in this matrix changes.
 
 - **Served code:** before the deploy, the live Worker was byte-identical to a build of tag `v1.3.0`. After it, the live Worker is byte-identical to a build of tag `v1.4.0`.

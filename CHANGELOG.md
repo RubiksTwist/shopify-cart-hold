@@ -4,7 +4,7 @@ Each version is a Git tag on `main` and matches exactly one deployment of the ho
 
 ## v1.5.0 — 2026-12-22
 
-Deployed: Worker `<worker version id>` (`fusetron-hold-test`), cron `*/5 * * * *`. Theme extension `<extension version>`. No D1 migration.
+Deployed: Worker `4efddffa-468b-4d6d-831a-4ab0368bd1ef` (`fusetron-hold-test`), 2026-12-22, cron `*/5 * * * *`. Theme extension `fusetron-draft-holds-test-29`, 2026-12-22. No D1 migration.
 
 - **Checkout refuses items that are out of stock.** A Draft Order can reserve more than Shopify has, so checkout could sell an ordinary item with no copy left, including one another shopper had reserved. Checkout now says "Not enough left in stock: …. Please update your cart and try again." Copies the shopper's own unpaid orders reserve still count as theirs. Items Shopify sells without stock are not checked.
 - **Ordinary items stay on the order.** Reserving or releasing a record after clicking Checkout used to drop the shopper's ordinary items from the open order. They now stay, with their gift notes.
