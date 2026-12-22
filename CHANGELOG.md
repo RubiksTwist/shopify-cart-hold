@@ -2,6 +2,23 @@
 
 Each version is a Git tag on `main` and matches exactly one deployment of the hold Worker and the theme extension. See [RELEASING.md](RELEASING.md) for how a version is cut and deployed. This file replaces the Shopify app template's changelog. For the template's history, see the upstream template repository.
 
+## v1.5.0 — 2026-12-22
+
+Deployed: Worker `<worker version id>` (`fusetron-hold-test`), cron `*/5 * * * *`. Theme extension `<extension version>`. No D1 migration.
+
+- **Checkout refuses items that are out of stock.** A Draft Order can reserve more than Shopify has, so checkout could sell an ordinary item with no copy left, including one another shopper had reserved. Checkout now says "Not enough left in stock: …. Please update your cart and try again." Copies the shopper's own unpaid orders reserve still count as theirs. Items Shopify sells without stock are not checked.
+- **Ordinary items stay on the order.** Reserving or releasing a record after clicking Checkout used to drop the shopper's ordinary items from the open order. They now stay, with their gift notes.
+- **Only bought items leave the cart.** After an order, the storefront used to clear the whole cart, including items added after clicking Checkout. It now asks the Worker what the paid order contained and takes out exactly that.
+- **One visitor leaving no longer holds up others.** If a visitor left while the Worker was fetching a Shopify token, everyone waiting on that token timed out. A request now waits up to 2 seconds, then fetches its own.
+- `GET /holds/:id` also returns `checkout`, which is `open`, `closed`, or `paid` with the order's items.
+
+Rolling back: roll back the theme extension before the Worker. The v1.5.0 storefront script needs `checkout` from the Worker, and without it bought items stay in the cart.
+
+Known limits:
+
+- Two shoppers who click Checkout within milliseconds on the same last copy can still both get it.
+- An ordinary item the shopper once tried to reserve still drops off the order when another record is reserved or released.
+
 ## v1.4.0 — 2026-11-25
 
 Deployed: Worker `6372f531-a5ad-4909-a596-c035ba08cfb5` (`fusetron-hold-test`), 2026-11-25, cron `*/5 * * * *`. Theme extension unchanged: `fusetron-draft-holds-test-28`. No D1 migration.
