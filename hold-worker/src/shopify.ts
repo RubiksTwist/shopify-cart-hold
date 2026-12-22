@@ -8,7 +8,7 @@
   VariantEligibilityNode,
   WorkerEnv,
 } from "./types.ts";
-import { SHOPIFY_FETCH_TIMEOUT_MS, shopifyReserveUntil } from "./domain.ts";
+import { SHARED_TOKEN_WAIT_MS, SHOPIFY_FETCH_TIMEOUT_MS, shopifyReserveUntil } from "./domain.ts";
 
 let cachedShopifyAccessToken: ShopifyAccessToken | undefined;
 let refreshingShopifyAccessToken: Promise<ShopifyAccessToken> | undefined;
@@ -45,16 +45,25 @@ async function shopifyAccessToken(env: WorkerEnv): Promise<string> {
     return cachedShopifyAccessToken.value;
   }
 
-  if (!refreshingShopifyAccessToken) {
-    refreshingShopifyAccessToken = requestOrganizationAccessToken(env);
+  // Cloudflare drops the request that started a refresh when its visitor leaves, and
+  // then the refresh never settles. So wait for it only briefly, on a timer of this
+  // request's own, before fetching a token here.
+  if (refreshingShopifyAccessToken) {
+    const shared = await Promise.race([
+      refreshingShopifyAccessToken.catch(() => undefined),
+      new Promise<undefined>((resolve) => setTimeout(resolve, SHARED_TOKEN_WAIT_MS)),
+    ]);
+    if (shared) return shared.value;
   }
 
+  const refresh = requestOrganizationAccessToken(env);
+  refreshingShopifyAccessToken = refresh;
   try {
-    const token = await refreshingShopifyAccessToken;
+    const token = await refresh;
     cachedShopifyAccessToken = token;
     return token.value;
   } finally {
-    refreshingShopifyAccessToken = undefined;
+    if (refreshingShopifyAccessToken === refresh) refreshingShopifyAccessToken = undefined;
   }
 }
 
