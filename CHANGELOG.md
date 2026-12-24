@@ -2,6 +2,15 @@
 
 Each version is a Git tag on `main` and matches exactly one deployment of the hold Worker and the theme extension. See [RELEASING.md](RELEASING.md) for how a version is cut and deployed. This file replaces the Shopify app template's changelog. For the template's history, see the upstream template repository.
 
+## v1.5.1 — 2026-12-24
+
+Deployed: Worker `<pending>` (`fusetron-hold-test`), 2026-12-24, cron `*/5 * * * *`. Theme extension unchanged: `fusetron-draft-holds-test-29`. No D1 migration.
+
+- **Two shoppers can't both check out the last copy.** Two shoppers who clicked Checkout at the same moment on the last copy of an item both read 1 in stock before either order reserved it, so both got it. Checkouts now take turns from the stock read to the order update, and the second shopper sees "Not enough left in stock: …".
+- A checkout that waits more than 4 seconds for its turn answers "Checkout is busy. Please click Checkout again in a moment."
+
+Rolling back: Worker only, to v1.5.0's `4efddffa-468b-4d6d-831a-4ab0368bd1ef`.
+
 ## v1.5.0 — 2026-12-22
 
 Deployed: Worker `4efddffa-468b-4d6d-831a-4ab0368bd1ef` (`fusetron-hold-test`), 2026-12-22, cron `*/5 * * * *`. Theme extension `fusetron-draft-holds-test-29`, 2026-12-22. No D1 migration.
