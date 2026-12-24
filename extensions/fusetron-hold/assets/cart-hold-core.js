@@ -1,6 +1,11 @@
 (() => {
   const numericVariantId = (id) => String(id || '').replace(/^gid:\/\/shopify\/ProductVariant\//, '');
 
+  function productIsEligible(tags, eligibleTag) {
+    const wanted = String(eligibleTag || '').trim().toLocaleLowerCase();
+    return Boolean(wanted) && Array.isArray(tags) && tags.some((tag) => String(tag).trim().toLocaleLowerCase() === wanted);
+  }
+
   function missingHolds(activeHolds, cart) {
     const cartVariantIds = new Set((cart?.items || []).map((item) => String(item.variant_id)));
     return activeHolds.filter((hold) => !cartVariantIds.has(numericVariantId(hold.variantId)));
@@ -28,6 +33,24 @@
     };
   }
 
+  // The new quantity of each cart line a paid order used up, by line key.
+  function cartUpdatesAfterOrder(cartItems, ordered) {
+    const bought = new Map();
+    for (const item of ordered) {
+      const variantId = numericVariantId(item.variantId);
+      bought.set(variantId, (bought.get(variantId) || 0) + item.quantity);
+    }
+    const updates = {};
+    for (const line of cartItems) {
+      const variantId = String(line.variant_id);
+      const taken = Math.min(line.quantity, bought.get(variantId) || 0);
+      if (!taken) continue;
+      bought.set(variantId, bought.get(variantId) - taken);
+      updates[line.key] = line.quantity - taken;
+    }
+    return updates;
+  }
+
   // The theme renders its own "Sold out" when the page loads while another shopper
   // holds the copy, so that text is never the label to restore.
   function showsSoldOut(label, strings) {
@@ -41,7 +64,9 @@
   window.FusetronCartHold = {
     activeHoldsFromResponse,
     availableActionLabel,
+    cartUpdatesAfterOrder,
     missingHolds,
+    productIsEligible,
     secureCheckoutSummary,
     shouldRefreshAfterMutations,
     showsSoldOut,

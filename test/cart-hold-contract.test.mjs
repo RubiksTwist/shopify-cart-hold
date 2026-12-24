@@ -87,3 +87,22 @@ test('restores the add label, not the theme\'s own "Sold out", when a held copy 
   assert.equal(showsSoldOut('Sold out', strings), true);
   assert.equal(showsSoldOut('Add to cart', strings), false);
 });
+
+test('treats a record as reservable only when it carries the hold tag', () => {
+  const { productIsEligible } = globalThis.FusetronCartHold;
+  assert.equal(productIsEligible(['Noise', 'On-Hold'], 'on-hold'), true);
+  assert.equal(productIsEligible(['on-hold-later', 'noise'], 'on-hold'), false);
+  assert.equal(productIsEligible([], 'on-hold'), false);
+  assert.equal(productIsEligible(null, 'on-hold'), false);
+  assert.equal(productIsEligible([''], ''), false);
+});
+
+test('after an order, counts one variant across all of its cart lines', () => {
+  const cart = [
+    { key: 'gift:1', variant_id: 1, quantity: 1 },
+    { key: 'plain:1', variant_id: 1, quantity: 2 },
+  ];
+  const ordered = [{ variantId: 'gid://shopify/ProductVariant/1', quantity: 1 }, { variantId: 'gid://shopify/ProductVariant/1', quantity: 1 }];
+
+  assert.deepEqual(globalThis.FusetronCartHold.cartUpdatesAfterOrder(cart, ordered), { 'gift:1': 0, 'plain:1': 1 });
+});

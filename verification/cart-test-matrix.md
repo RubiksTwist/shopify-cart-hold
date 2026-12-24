@@ -8,6 +8,53 @@ Fixtures: R is GATE - The Numbers, variant 45065195421915, $23. N is INSTANT - I
 
 ## Latest deployed results
 
+Worker `3c12c5bb-0fee-49ae-9acb-5180fc67329d` (v1.5.1) is deployed with extension `fusetron-draft-holds-test-29` (unchanged), on 2026-12-24 at 9:44 AM ET. No D1 migration. Checkouts take turns from the stock read to the Draft Order write, so two shoppers can't both check out the last copy.
+
+- **Service guards** (`2026-12-24T14-45-06Z-service-guards`): all 8 checks passed on the new Worker.
+- **Stock drops at once** (`2026-12-24T14-45-11Z-stock-drop`, one live reservation): with JLIAT reserved, checkout with GATE's only copy answered 200, and 836 ms later a checkout for 2 copies was refused by name. That refusal needs Shopify's count to show the first reservation already (0 left plus the shopper's 1 is less than 2). JLIAT was released, and JLIAT and GATE both read available again. Nothing was paid.
+- **Not seen live:** two shoppers clicking Checkout at the same moment. It passes in the Worker tests, which mock Shopify.
+
+Tests: 98 Worker and 14 storefront.
+
+### Previous: Worker `4efddffa` (v1.5.0) + extension `test-29`
+
+Worker `4efddffa-468b-4d6d-831a-4ab0368bd1ef` and extension `fusetron-draft-holds-test-29` (both v1.5.0) are deployed, on 2026-12-22. No D1 migration.
+
+- **Served code:** the uploaded Worker bundle is byte-identical to a build of tag `v1.5.0`. `cart-hold.js` and `cart-hold-core.js` on the CDN are byte-identical to the tag.
+- **Read-only journeys** (`2026-12-22T23-00-10Z-service-guards` on the new Worker, `2026-12-22T23-07-06Z-product-page` on both): all checks passed.
+- **One live reservation** (`2026-12-22T23-00-15Z-mixed-checkout`, new Worker with extension `test-28`): JLIAT was reserved with N in the cart. Shopify's checkout page opened with both items, $48.00. The release answered 200 and the record was available again. Nothing was paid.
+- **One check in that run failed, and the check was wrong.** It expected a refusal for 25 copies of N. Shopify does not track stock for N, so checkout was right to allow them.
+- **After an order** (`2026-12-22T23-07-43Z-after-deploy`): for a released order, the live page forgot the checkout and left the cart alone. With a simulated `paid` answer for 1 copy, it took 1 of 2 copies out of the cart. No real paid order was tested.
+- **Out-of-stock refusal** (`2026-12-23T00-54-55Z-mixed-checkout`, 7:55 PM ET on 2026-12-22): with JLIAT reserved, checkout refused 2 copies of GATE, which has 1, and named it. JLIAT was released and is available again. Nothing was paid.
+- **Not seen live:** ordinary items kept on the order when a second record is reserved or released. It passes in the Worker tests, which mock Shopify.
+
+Tests: 97 Worker and 14 storefront.
+
+### Previous: Worker `6372f531` (v1.4.0) + extension `test-28`
+
+Worker `6372f531-a5ad-4909-a596-c035ba08cfb5` (v1.4.0) is deployed with extension `fusetron-draft-holds-test-28` (unchanged), on 2026-11-25. No D1 migration. It adds the reservation activity page that the app shows in Shopify admin. No cart, reservation, or checkout case in this matrix changes.
+
+- **Served code:** before the deploy, the live Worker was byte-identical to a build of tag `v1.3.0`. After it, the live Worker is byte-identical to a build of tag `v1.4.0`.
+- **Storefront path** (`2026-11-25T22-24-01Z-service-guards`, `2026-11-25T22-24-05Z-product-page`): both read-only journeys passed on `6372f531`. Proxy availability answered 200, and unsigned or forged requests got 401. Storefront requests pass through the refactored `validAppProxyRequest`.
+- **Admin page gate:** an unsigned `GET /`, and a launch with a forged `hmac`, got the status card with no activity. `GET /admin/activity` with no token or a forged token got 401.
+- **Real admin launch** (2026-11-25T22:26:55Z, from `wrangler tail`): the store owner opened the app in Shopify admin. Shopify sent `admin_theme`, `embedded`, `hmac`, `host`, `id_token`, `locale`, `session`, `shop` and `timestamp`. The launch answered 200, and the page's next two refreshes answered 204, which only a verified launch produces. No warning or exception was logged. The launch used 10 ms of CPU and the refreshes 3 ms and 2 ms, one sample each.
+- **Before deploy**, headless Chrome ran the page against the Worker's code with a copy of the live event log and a mocked Shopify: 20/20 checks passed. The refactored `validAppProxyRequest` agreed with the one on `main` on 15/15 cases, and `validAdminLaunchRequest` agreed with `@shopify/shopify-api` 13.1.0 on 8/8 launch cases.
+- **Not run:** the hold journeys, which need `--live-hold` approval. The release changes no reservation logic.
+
+Tests: 83 Worker and 8 storefront.
+
+### Previous: extension `test-28` (v1.3.0) + Worker `91d88377`
+
+Extension `fusetron-draft-holds-test-28` (v1.3.0) is deployed with Worker `91d88377-a8b7-44a7-9e7a-6633967e37f7` (unchanged), on 2026-11-24. It fixes C25: an `on-hold` record added from the Quick View popup now gets a reservation.
+
+- **Served code:** `cart-hold.js` and `cart-hold-core.js` on the CDN are byte-identical to tag `v1.3.0`. The product page renders `data-product-tags` as `["on-hold"]`.
+- **C25 live** (2026-11-24T19:46Z): Quick View on R added through the hold service (201, `#D106`). The drawer showed "Reserved for 09:56 minutes" and no `/cart/add` request was made. The hold was released at once. Afterwards: no live holds.
+- **Before deploy**, the undeployed scripts ran on the live pages in Chromium, Firefox and WebKit, with the hold service mocked: Quick View reserve, Quick View on a held copy ("Sold out", no cart add), Quick View on an untagged record (Quick View's own add runs), and product-page reserve. 54/54 checks passed.
+
+Tests: 73 Worker and 8 storefront.
+
+### Previous: Worker `91d88377` (v1.2.0) + extension `test-26`
+
 Worker `91d88377-a8b7-44a7-9e7a-6633967e37f7` (v1.2.0) is deployed with extension `fusetron-draft-holds-test-26` (unchanged), on 2026-11-23, after D1 migration `0005_session_locks`. It fixes F17 and F18, which both failed live on `fe7fcbd3` first. Three independent reviews shaped the fix; see CHANGELOG v1.2.0.
 
 - **F17** (`2026-11-23T05-29-38Z-pair`): two records added at once by one shopper landed on one Draft Order (`#D90`), Shopify reported both reserved, no session lock was left, and both were released. On `fe7fcbd3` the same run made `#D87` and `#D88`.
@@ -135,7 +182,7 @@ The first checkout navigation returned `This invoice is not available yet, pleas
 | C22 | Full /cart page | R visible or explicit route to reserved checkout; no silent omission | Pending |
 | C23 | Header cart count | Native quantities plus missing reserved lines, counted once | Pending |
 | C24 | Cart subtotal | Sum of ordinary lines and missing reserved prices, counted once | Pending |
-| C25 | Collection quick-add / quick-view | Eligible item cannot bypass reservation flow | Pending; current handler is product-page scoped |
+| C25 | Collection quick-add / quick-view | Eligible item cannot bypass reservation flow | Live passed v1.3.0 (Quick View reserves R; `#D106`, released). Quick View is hidden at phone width |
 | C26 | Product variant switch | Selected variant held; sibling variant not substituted | Pending |
 
 ## Time and session behavior

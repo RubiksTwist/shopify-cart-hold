@@ -2,16 +2,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
 import worker from "../src/index.ts";
 import {
   CHECKOUT_GRACE_MS,
   READY_POLL_BUDGET_MS,
   SESSION_LOCK_LEASE_MS,
+  SHARED_TOKEN_WAIT_MS,
   SHOPIFY_FETCH_TIMEOUT_MS,
   SHOPIFY_RESERVE_GRACE_MS,
 } from "../src/domain.ts";
-import { createHold, prepareCheckout } from "../src/holds.ts";
+import { createHold, handleDraftOrderWebhook, prepareCheckout } from "../src/holds.ts";
 import { activateHold, findHoldById } from "../src/store.ts";
 
 const MIGRATIONS_DIR = path.resolve(import.meta.dirname, "../migrations");
@@ -156,11 +157,44 @@ async function signAppProxyUrl(rawUrl: string, secret: string): Promise<string> 
 }
 
 type GraphqlMockHandler = (query: string, variables: Record<string, unknown>) => unknown;
+type DraftLine = { variantId: string; quantity: number; customAttributes?: Array<{ key: string; value: string }> };
+type Stock = { title?: string; available?: number; tracked?: boolean; policy?: "DENY" | "CONTINUE" };
+
+const draftLinesResponse = (lines: DraftLine[] | undefined, status = "OPEN") => ({
+  data: {
+    draftOrder: lines
+      ? { status, lineItems: { nodes: lines.map((line) => ({ quantity: line.quantity, variant: { id: line.variantId }, customAttributes: line.customAttributes ?? [] })) } }
+      : null,
+  },
+});
+const stockResponse = (ids: string[], stockOf: (id: string) => Stock) => ({
+  data: {
+    nodes: ids.map((id) => {
+      const { title = `Item ${id.split("/").pop()}`, available = 25, tracked = true, policy = "DENY" } = stockOf(id);
+      return { id, inventoryQuantity: available, inventoryPolicy: policy, product: { title }, inventoryItem: { tracked } };
+    }),
+  },
+});
 
 const originalFetch = globalThis.fetch;
 
 function installShopifyFetchMock(handler: GraphqlMockHandler) {
   const calls: Array<{ url: string; query?: string; variables?: Record<string, unknown> }> = [];
+  // Answers the two reads every test's Shopify needs: a draft holds the lines last
+  // written to it, and everything is in stock. A test that cares handles them itself.
+  const written = new Map<string, DraftLine[]>();
+  const answer: GraphqlMockHandler = (query, variables) => {
+    try {
+      const result = handler(query, variables);
+      const lines = (variables.input as { lineItems?: DraftLine[] } | undefined)?.lineItems;
+      if (lines && variables.id) written.set(String(variables.id), lines);
+      return result;
+    } catch (error) {
+      if (query.includes("DraftOrderLines")) return draftLinesResponse(written.get(String(variables.id)) ?? []);
+      if (query.includes("CheckoutStock")) return stockResponse(variables.ids as string[], () => ({}));
+      throw error;
+    }
+  };
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (url.endsWith("/admin/oauth/access_token")) {
@@ -173,7 +207,7 @@ function installShopifyFetchMock(handler: GraphqlMockHandler) {
     if (url.includes("/graphql.json")) {
       const body = JSON.parse(String(init?.body ?? "{}")) as { query: string; variables: Record<string, unknown> };
       calls.push({ url, query: body.query, variables: body.variables });
-      const result = handler(body.query, body.variables);
+      const result = answer(body.query, body.variables);
       return new Response(JSON.stringify(result), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -1192,7 +1226,10 @@ describe("hold-worker behavior contract", () => {
     );
     assert.equal(release1.status, 200);
     assert.equal(deleteCount, 0);
-    assert.deepEqual(updatedSnapshots[2], [{ variantId: "gid://shopify/ProductVariant/222", quantity: 1 }]);
+    assert.deepEqual(updatedSnapshots[2], [
+      { variantId: "gid://shopify/ProductVariant/222", quantity: 1 },
+      { variantId: "gid://shopify/ProductVariant/333", quantity: 2 },
+    ]);
 
     // Releasing the last hold2 deletes the Draft Order
     const release2 = await worker.fetch(
@@ -1659,6 +1696,50 @@ describe("hold lifecycle races", () => {
   });
 });
 
+describe("Shopify access token", () => {
+  // A fresh copy of the module has no token yet, like a Worker that just started.
+  let copies = 0;
+  const coldShopify = async (): Promise<typeof import("../src/shopify.ts")> => import(`../src/shopify.ts?cold=${++copies}`);
+  const tokenResponse = () => Response.json({ access_token: "shpat_test_token", expires_in: 86400 });
+  const installTokenMock = (requestToken: (attempt: number) => Promise<Response>) => {
+    const seen = { tokenRequests: 0 };
+    globalThis.fetch = (async (input: RequestInfo | URL) =>
+      String(input).endsWith("/admin/oauth/access_token") ? requestToken(++seen.tokenRequests) : Response.json({ data: {} })) as typeof fetch;
+    return seen;
+  };
+  const env = makeEnv({} as D1Database) as any;
+
+  afterEach(() => mock.timers.reset());
+
+  it("a visitor who leaves during the token request does not hold up the visitors after them", { timeout: 5_000 }, async () => {
+    const { shopifyGraphql } = await coldShopify();
+    // Cloudflare drops the first visitor's request when they leave, so it never settles.
+    const seen = installTokenMock((attempt) => (attempt === 1 ? new Promise(() => {}) : Promise.resolve(tokenResponse())));
+    mock.timers.enable({ apis: ["setTimeout"] });
+    void shopifyGraphql(env, "query A", {});
+    const next = shopifyGraphql(env, "query B", {});
+    mock.timers.tick(SHARED_TOKEN_WAIT_MS);
+    assert.deepEqual(await next, { data: {} });
+    assert.deepEqual(await shopifyGraphql(env, "query C", {}), { data: {} });
+    assert.equal(seen.tokenRequests, 2);
+  });
+
+  it("visitors who arrive together share one token request", async () => {
+    const { shopifyGraphql } = await coldShopify();
+    const seen = installTokenMock(async () => tokenResponse());
+    await Promise.all(Array.from({ length: 5 }, () => shopifyGraphql(env, "query", {})));
+    assert.equal(seen.tokenRequests, 1);
+  });
+
+  it("a failed token request is retried by the visitor who was waiting on it", async () => {
+    const { shopifyGraphql } = await coldShopify();
+    const seen = installTokenMock(async (attempt) => (attempt === 1 ? new Response("busy", { status: 503 }) : tokenResponse()));
+    const [first, second] = await Promise.allSettled([shopifyGraphql(env, "query A", {}), shopifyGraphql(env, "query B", {})]);
+    assert.deepEqual([first.status, second.status], ["rejected", "fulfilled"]);
+    assert.equal(seen.tokenRequests, 2);
+  });
+});
+
 describe("shared Draft Order writes and checkout expiry", () => {
   const sessionHashOf = async (session: string) => {
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(session)));
@@ -2035,14 +2116,606 @@ describe("shared Draft Order writes and checkout expiry", () => {
   });
 
   it("a request holding the lock finishes inside its lease even when every Shopify call is slow", () => {
-    // One Draft Order write at worst: token refresh, the call, and one 401 retry of both.
-    const write = 4 * SHOPIFY_FETCH_TIMEOUT_MS;
-    // Checkout: a write, then readiness polling until its budget ends, plus one last call.
-    const checkout = write + READY_POLL_BUDGET_MS + SHOPIFY_FETCH_TIMEOUT_MS;
-    // A failed Add on a shared draft: its write, then the rollback write.
-    const failedAdd = 2 * write;
+    const call = SHOPIFY_FETCH_TIMEOUT_MS;
+    // A token lasts a day, so a request fetches one when it starts cold and at most
+    // one more, with one repeated call, if Shopify answers 401.
+    const token = SHARED_TOKEN_WAIT_MS + call;
+    const tokens = token + call + token;
+    // Checkout: stock, the shopper's own drafts (read together) and the write, then
+    // readiness polling until its budget ends, plus one last call.
+    const checkout = tokens + 3 * call + READY_POLL_BUDGET_MS + call;
+    // A failed Add on a shared draft: read and write, then the rollback's read and write.
+    const failedAdd = tokens + 4 * call;
     for (const [name, worst] of Object.entries({ checkout, failedAdd })) {
       assert.ok(worst < SESSION_LOCK_LEASE_MS, `${name}: ${worst} ms must be under the ${SESSION_LOCK_LEASE_MS} ms lease`);
     }
+  });
+});
+
+describe("ordinary cart items on a shared Draft Order", () => {
+  const RECORD = "gid://shopify/ProductVariant/111";
+  const SECOND_RECORD = "gid://shopify/ProductVariant/112";
+  const LP = "gid://shopify/ProductVariant/900";
+  const inMinutes = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+  // One store with one shopper's holds. Every open draft reserves its lines, and
+  // Shopify lets a draft reserve more than there is, so stock can go below zero.
+  async function openStore(onHand: Record<string, Stock>) {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db) as any;
+    const hashOf = async (session: string) => {
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(session)));
+      return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+    };
+    const sessionHash = await hashOf("shopper");
+    const drafts = new Map<string, { status: string; lines: DraftLine[] }>();
+    const failing = { nextUpdate: false, reads: false };
+    const available = (id: string) =>
+      (onHand[id]?.available ?? 1) - [...drafts.values()].filter((draft) => draft.status === "OPEN").flatMap((draft) => draft.lines)
+        .filter((line) => line.variantId === id).reduce((sum, line) => sum + line.quantity, 0);
+    const calls = installShopifyFetchMock((query, variables) => {
+      const id = String(variables.id);
+      if (query.includes("DraftOrderLines")) {
+        return failing.reads ? { errors: [{ message: "Injected Shopify outage" }] } : draftLinesResponse(drafts.get(id)?.lines, drafts.get(id)?.status);
+      }
+      if (query.includes("CheckoutStock")) return stockResponse(variables.ids as string[], (variant) => ({ ...onHand[variant], available: available(variant) }));
+      if (query.includes("productVariant")) {
+        return { data: { productVariant: { id, availableForSale: true, product: { tags: ["on-hold"], status: "ACTIVE", tracksInventory: true }, inventoryItem: { inventoryLevels: { nodes: [{ quantities: [{ name: "available", quantity: available(id) }] }] } } } } };
+      }
+      if (query.includes("draftOrderUpdate")) {
+        drafts.get(id)!.lines = (variables.input as { lineItems: DraftLine[] }).lineItems;
+        if (failing.nextUpdate) {
+          failing.nextUpdate = false;
+          throw new Error("Shopify applied the update, then the connection dropped.");
+        }
+        return { data: { draftOrderUpdate: { draftOrder: { id, invoiceUrl: "https://example/invoice", status: "OPEN", ready: true }, userErrors: [] } } };
+      }
+      throw new Error(`Unexpected query: ${query}`);
+    });
+    const send = async (path: string, body?: unknown, session = "shopper") => {
+      const { ctx, flush } = makeCtx();
+      const response = await worker.fetch(new Request(`https://worker.example/holds${path}`, {
+        method: body ? "POST" : "GET",
+        headers: { "content-type": "application/json", "x-hold-session": session, "idempotency-key": crypto.randomUUID() },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      }), env, ctx);
+      await flush();
+      return { status: response.status, body: (await response.json()) as { error?: string; checkoutUrl?: string; checkout?: unknown } };
+    };
+    return {
+      db,
+      sqlite,
+      drafts,
+      failing,
+      available,
+      updates: () => calls.filter((call) => call.query?.includes("draftOrderUpdate")).length,
+      async otherShopper(id: string, variantId: string, draftId: string) {
+        sqlite.prepare("INSERT INTO holds (id, shop_domain, variant_id, draft_order_id, draft_order_name, invoice_url, session_hash, idempotency_key, status, created_at, expires_at) VALUES (?, ?, ?, ?, '#D2', 'https://example/invoice', ?, ?, 'active', ?, ?)")
+          .run(id, env.SHOPIFY_STORE_DOMAIN, variantId, draftId, await hashOf("other shopper"), id, new Date().toISOString(), inMinutes(8));
+        drafts.set(draftId, { status: "OPEN", lines: [{ variantId, quantity: 1 }] });
+        return {
+          checkout: (...cartItems: Array<{ variantId: string; quantity: number }>) => send(`/${id}/checkout`, { cartItems }, "other shopper"),
+        };
+      },
+      hold(id: string, variantId: string, draftId: string, { expiresAt = inMinutes(8), checkoutStartedAt = null as string | null } = {}) {
+        sqlite.prepare("INSERT INTO holds (id, shop_domain, variant_id, draft_order_id, draft_order_name, invoice_url, session_hash, idempotency_key, status, created_at, expires_at, checkout_started_at) VALUES (?, ?, ?, ?, '#D1', 'https://example/invoice', ?, ?, 'active', ?, ?, ?)")
+          .run(id, env.SHOPIFY_STORE_DOMAIN, variantId, draftId, sessionHash, id, new Date().toISOString(), expiresAt, checkoutStartedAt);
+        const draft = drafts.get(draftId) ?? { status: "OPEN", lines: [] };
+        draft.lines.push({ variantId, quantity: 1 });
+        drafts.set(draftId, draft);
+        return {
+          checkout: (...cartItems: Array<{ variantId: string; quantity: number; properties?: Record<string, string> }>) => send(`/${id}/checkout`, { cartItems }),
+          release: () => send(`/${id}/release`, {}),
+          read: () => send(`/${id}`),
+        };
+      },
+      add: (variantId: string) => send("", { variantId, quantity: 1, sessionToken: "shopper" }),
+      // The shopper pays, and Shopify's webhook tells the Worker.
+      async pay(draftId: string) {
+        drafts.get(draftId)!.status = "COMPLETED";
+        await handleDraftOrderWebhook("update", JSON.stringify({ admin_graphql_api_id: draftId, status: "completed" }), env);
+      },
+    };
+  }
+  const HOLD_1 = "00000000-0000-0000-0000-000000000901";
+  const HOLD_2 = "00000000-0000-0000-0000-000000000902";
+
+  it("checkout refuses an item whose last copy another shopper has reserved, and names it", async () => {
+    const store = await openStore({ [LP]: { title: "Rare LP", available: 1 } });
+    store.drafts.set("another shopper's draft", { status: "OPEN", lines: [{ variantId: LP, quantity: 1 }] });
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    const { status, body } = await hold.checkout({ variantId: LP, quantity: 1 });
+    assert.equal(status, 409);
+    assert.match(body.error!, /Rare LP/);
+    assert.equal(store.updates(), 0);
+    assert.equal(store.available(LP), 0);
+    assert.equal(store.sqlite.prepare("SELECT status FROM holds WHERE id = ?").get(HOLD_1)?.status, "active");
+    store.sqlite.close();
+  });
+
+  it("two shoppers who click Checkout at once on the last copy can't both get it", async () => {
+    const store = await openStore({ [LP]: { title: "Rare LP", available: 1 } });
+    const mine = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    const theirs = await store.otherShopper(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/2");
+    // Shopify takes time to answer, so both stock reads can land before either write.
+    const shopify = globalThis.fetch;
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return shopify(...args);
+    }) as typeof fetch;
+    const results = await Promise.all([mine.checkout({ variantId: LP, quantity: 1 }), theirs.checkout({ variantId: LP, quantity: 1 })]);
+    assert.deepEqual(results.map((result) => result.status).sort(), [200, 409]);
+    assert.match(results.find((result) => result.status === 409)!.body.error!, /Rare LP/);
+    assert.equal(store.available(LP), 0);
+    store.sqlite.close();
+  });
+
+  it("a second click on Checkout is not refused for the copy the first click reserved", async () => {
+    const store = await openStore({ [LP]: { available: 1 } });
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 200);
+    assert.equal(store.available(LP), 0);
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 200);
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 2 })).status, 409);
+    store.sqlite.close();
+  });
+
+  it("a new reservation can check out the copy the shopper's own earlier Draft Order still reserves", async () => {
+    // Its checkout ran out of time, or its release has not reached Shopify yet.
+    for (const status of ["active", "release_requested"]) {
+      const store = await openStore({ [LP]: { available: 1 } });
+      store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1", { expiresAt: inMinutes(-1), checkoutStartedAt: inMinutes(-5) });
+      store.sqlite.prepare("UPDATE holds SET status = ?").run(status);
+      store.drafts.get("gid://shopify/DraftOrder/1")!.lines.push({ variantId: LP, quantity: 1 });
+      const hold = store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/2");
+      assert.equal(store.available(LP), 0);
+      assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 200, status);
+      store.sqlite.close();
+    }
+  });
+
+  it("a hold reports what its paid order contained, also when another record on the order was released", async () => {
+    const store = await openStore({ [LP]: { available: 5 } });
+    const released = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    const paid = store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/1");
+    await released.checkout({ variantId: LP, quantity: 2 });
+    await released.release();
+    assert.deepEqual((await released.read()).body.checkout, { status: "open" });
+    await store.pay("gid://shopify/DraftOrder/1");
+    const checkout = { status: "paid", items: [{ variantId: SECOND_RECORD, quantity: 1 }, { variantId: LP, quantity: 2 }] };
+    assert.deepEqual((await released.read()).body.checkout, checkout);
+    assert.deepEqual((await paid.read()).body.checkout, checkout);
+    store.sqlite.close();
+  });
+
+  it("a hold whose Draft Order ended unpaid reports a closed checkout", async () => {
+    const store = await openStore({});
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    await handleDraftOrderWebhook("delete", JSON.stringify({ admin_graphql_api_id: "gid://shopify/DraftOrder/1" }), makeEnv(store.db) as any);
+    assert.deepEqual((await hold.read()).body.checkout, { status: "closed" });
+    store.sqlite.close();
+  });
+
+  it("a paid order Shopify can't show yet is an error to retry, not an empty order", async () => {
+    const store = await openStore({});
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    await store.pay("gid://shopify/DraftOrder/1");
+    store.failing.reads = true;
+    const { status, body } = await hold.read();
+    assert.equal(status, 502);
+    assert.equal(body.checkout, undefined);
+    store.sqlite.close();
+  });
+
+  it("a copy the shopper already paid for does not count as still theirs to check out", async () => {
+    const store = await openStore({ [LP]: { available: 0 } });
+    // Shopify completed this order, and its webhook has not arrived yet.
+    store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    store.drafts.set("gid://shopify/DraftOrder/1", { status: "COMPLETED", lines: [{ variantId: LP, quantity: 1 }] });
+    const hold = store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/2");
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 1 })).status, 409);
+    store.sqlite.close();
+  });
+
+  const GIFT_LP = { variantId: LP, quantity: 2, customAttributes: [{ key: "Note", value: "gift" }] };
+
+  it("reserving another record keeps the cart items an earlier Checkout put on the order", async () => {
+    const store = await openStore({ [LP]: { available: 5 } });
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 2, properties: { Note: "gift" } })).status, 200);
+    assert.equal((await store.add(SECOND_RECORD)).status, 201);
+    assert.deepEqual(store.drafts.get("gid://shopify/DraftOrder/1")!.lines, [
+      { variantId: RECORD, quantity: 1 },
+      { variantId: SECOND_RECORD, quantity: 1 },
+      GIFT_LP,
+    ]);
+    store.sqlite.close();
+  });
+
+  it("releasing a record keeps the cart items and drops only that record", async () => {
+    const store = await openStore({ [LP]: { available: 5 } });
+    const first = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    store.hold(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/1");
+    assert.equal((await first.checkout({ variantId: LP, quantity: 2, properties: { Note: "gift" } })).status, 200);
+    assert.equal((await first.release()).status, 200);
+    assert.deepEqual(store.drafts.get("gid://shopify/DraftOrder/1")!.lines, [{ variantId: SECOND_RECORD, quantity: 1 }, GIFT_LP]);
+    assert.equal(store.available(RECORD), 1);
+    store.sqlite.close();
+  });
+
+  it("an Add that fails after Shopify applied it frees the record and keeps the cart items", async () => {
+    const store = await openStore({ [LP]: { available: 5 } });
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    assert.equal((await hold.checkout({ variantId: LP, quantity: 2, properties: { Note: "gift" } })).status, 200);
+    store.failing.nextUpdate = true;
+    assert.equal((await store.add(SECOND_RECORD)).status, 502);
+    assert.deepEqual(store.drafts.get("gid://shopify/DraftOrder/1")!.lines, [{ variantId: RECORD, quantity: 1 }, GIFT_LP]);
+    assert.equal(store.available(SECOND_RECORD), 1);
+    store.sqlite.close();
+  });
+
+  it("items Shopify sells without stock still check out", async () => {
+    const PREORDER = "gid://shopify/ProductVariant/901";
+    const GIFT_CARD = "gid://shopify/ProductVariant/902";
+    const store = await openStore({ [PREORDER]: { available: 0, policy: "CONTINUE" }, [GIFT_CARD]: { available: 0, tracked: false } });
+    const hold = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    assert.equal((await hold.checkout({ variantId: PREORDER, quantity: 2 }, { variantId: GIFT_CARD, quantity: 1 })).status, 200);
+    store.sqlite.close();
+  });
+});
+
+describe("admin activity page", () => {
+  const SECRET = "test-api-secret";
+  const SHOP = "fusetronsound-test.myshopify.com";
+  const SESSION_A = "3609ab".padEnd(64, "0");
+  const SESSION_B = "c0ffee".padEnd(64, "1");
+  const minutes = (count: number) => new Date(Date.now() + count * 60_000).toISOString();
+
+  async function hex(secret: string, message: string): Promise<string> {
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message)));
+    return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function launchUrl({ shop = SHOP, timestamp = Math.floor(Date.now() / 1000) } = {}): Promise<URL> {
+    const params: Record<string, string> = {
+      embedded: "1",
+      host: "YWRtaW4uc2hvcGlmeS5jb20vc3RvcmUvZnVzZXRyb24",
+      id_token: "header.payload.signature",
+      locale: "en",
+      session: "f00d",
+      shop,
+      timestamp: String(timestamp),
+    };
+    const message = Object.keys(params).sort().map((key) => `${key}=${params[key]}`).join("&");
+    const url = new URL("https://worker.example/");
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+    url.searchParams.set("hmac", await hex(SECRET, message));
+    return url;
+  }
+
+  type SeedHold = {
+    variant: string;
+    session: string;
+    status: string;
+    createdAt: string;
+    expiresAt: string;
+    draft?: string;
+    checkoutAt?: string | null;
+    releasedAt?: string | null;
+  };
+
+  function setup() {
+    const { db, sqlite } = createSqliteD1();
+    const env = makeEnv(db, { ALLOW_DEMO_ROUTES: undefined });
+    let n = 0;
+    const hold = (fields: SeedHold) => {
+      const id = `00000000-0000-0000-0000-${String(++n).padStart(12, "0")}`;
+      const draft = fields.draft ?? String(n);
+      sqlite.prepare(
+        "INSERT INTO holds (id, shop_domain, variant_id, draft_order_id, draft_order_name, session_hash, idempotency_key, status, created_at, expires_at, released_at, checkout_started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(id, SHOP, `gid://shopify/ProductVariant/${fields.variant}`, `gid://shopify/DraftOrder/${draft}`, `#D${draft}`, fields.session, `key-${n}`, fields.status, fields.createdAt, fields.expiresAt, fields.releasedAt ?? null, fields.checkoutAt ?? null);
+      return id;
+    };
+    const event = (holdId: string, type: string, details: string | null, createdAt: string) =>
+      sqlite.prepare("INSERT INTO hold_events (hold_id, event_type, details, created_at) VALUES (?, ?, ?, ?)").run(holdId, type, details, createdAt);
+    return { env, sqlite, hold, event };
+  }
+
+  function seedTypicalDay({ hold, event }: ReturnType<typeof setup>) {
+    for (const variant of ["111", "222", "333"]) {
+      const id = hold({ variant, session: SESSION_A, status: "expired", draft: "1", createdAt: minutes(-40), expiresAt: minutes(-10), checkoutAt: minutes(-35), releasedAt: minutes(-10) });
+      event(id, "created", JSON.stringify({ draftOrderId: "gid://shopify/DraftOrder/1" }), minutes(-40));
+      if (variant === "111") event(id, "checkout_prepared", JSON.stringify({ lineCount: 4, heldCount: 3 }), minutes(-35));
+      event(id, "expired", "Demo action released the Shopify inventory reservation.", minutes(-10));
+    }
+    const removed = hold({ variant: "444", session: SESSION_B, status: "released", draft: "2", createdAt: minutes(-8), expiresAt: minutes(-6), releasedAt: minutes(-6) });
+    event(removed, "created", null, minutes(-8));
+    event(removed, "released", "Removed released item from shared Shopify Draft Order.", minutes(-6));
+    hold({ variant: "555", session: SESSION_B, status: "active", draft: "3", createdAt: minutes(-5), expiresAt: minutes(5) });
+    hold({ variant: "666", session: SESSION_A, status: "active", draft: "4", createdAt: minutes(-12), expiresAt: minutes(-2), checkoutAt: minutes(-4) });
+  }
+
+  function mockStore(titles: Record<string, string>) {
+    return installShopifyFetchMock((query, variables) => {
+      if (!query.includes("AdminActivityLookup")) throw new Error(`Unexpected query: ${query}`);
+      return {
+        data: {
+          shop: { ianaTimezone: "America/Toronto" },
+          nodes: (variables.ids as string[]).map((id) => {
+            const title = titles[id.split("/").pop()!];
+            return title ? { id, title: "Default Title", product: { title } } : null;
+          }),
+        },
+      };
+    });
+  }
+
+  const tokenFrom = (html: string) => html.match(/data-token="([^"]+)"/)?.[1] ?? "";
+  const versionFrom = (html: string) => html.match(/data-version="([^"]*)"/)?.[1] ?? "";
+  const dayName = (at: string, timeZone: string) =>
+    new Intl.DateTimeFormat("en-US", { timeZone, weekday: "long", month: "long", day: "numeric" }).format(Date.parse(at));
+
+  async function openPage(seed: ReturnType<typeof setup>, ctx: ReturnType<typeof makeCtx>["ctx"]) {
+    const html = await (await worker.fetch(new Request(await launchUrl()), seed.env as any, ctx)).text();
+    const poll = (after?: string) =>
+      worker.fetch(
+        new Request(`https://worker.example/admin/activity?token=${encodeURIComponent(tokenFrom(html))}${after === undefined ? "" : `&after=${encodeURIComponent(after)}`}`),
+        seed.env as any,
+        ctx,
+      );
+    return { html, version: versionFrom(html), poll };
+  }
+
+  async function atTime<T>(offsetMs: number, run: () => Promise<T>): Promise<T> {
+    const realNow = Date.now;
+    Date.now = () => realNow() + offsetMs;
+    try {
+      return await run();
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  it("an unsigned visit shows only the status note, never activity", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    const calls = mockStore({ "111": "Nature Of Nature" });
+    const { ctx, flush } = makeCtx();
+    const response = await worker.fetch(new Request("https://worker.example/"), seed.env as any, ctx);
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /Open this app from your Shopify admin to see reservation activity\./);
+    assert.doesNotMatch(html, /Nature Of Nature|Shopper|data-token|Reserved/);
+    assert.equal(calls.filter((call) => call.query).length, 0);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("a signed Shopify admin launch shows what shoppers did, with titles escaped", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    const calls = mockStore({
+      "111": "Nature Of Nature",
+      "222": `<script>alert("x")</script> & Co`,
+      "333": "The Numbers",
+      "444": "Instant",
+      "555": "Live One",
+      "666": "Paying Now",
+    });
+    const { ctx, flush } = makeCtx();
+    const response = await worker.fetch(new Request(await launchUrl()), seed.env as any, ctx);
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-frame-options"), null);
+    assert.match(html, /Reserved &quot;Nature Of Nature&quot;\.</);
+    assert.match(html, /Went to checkout with 3 reserved records\.</);
+    assert.match(html, /&quot;The Numbers&quot; is back on sale\. Checkout wasn&#39;t paid in time\.</);
+    assert.match(html, /&quot;Instant&quot; is back on sale\. The shopper removed it from the cart\.</);
+    assert.match(html, /Shopper 3609 · Draft Order #D1/);
+    assert.match(html, /Shopper C0FF/);
+    assert.match(html, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt; &amp; Co/);
+    assert.doesNotMatch(html, /<script>alert/);
+    assert.match(html, new RegExp(`<h3>${dayName(minutes(-6), "America/Toronto")}</h3>`));
+    assert.doesNotMatch(html, /Today|Yesterday|min left|Updated/);
+    assert.doesNotMatch(html, /[—–]/);
+    assert.match(html, /Live One<\/span><span class="when">Reserved until \d{1,2}:\d{2}\s[AP]M</);
+    assert.match(html, /Paying Now<\/span><span class="when">At checkout, held until \d{1,2}:\d{2}\s[AP]M</);
+    assert.doesNotMatch(html, /Instant<\/span><span class="when">/);
+    assert.match(html, /data-token="\d+\.[0-9a-f]{64}"/);
+    assert.match(html, /data-version="9\.2"/);
+    assert.match(html, /data-time-zone="America\/Toronto"/);
+    assert.match(html, /checks for new activity every 15 seconds\. <span id="checked"><\/span>/);
+    assert.equal(calls.filter((call) => call.query).length, 1);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("rejects a launch whose signature, shop or timestamp does not check out", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    mockStore({ "111": "Nature Of Nature" });
+    const tamperedParam = await launchUrl();
+    tamperedParam.searchParams.set("locale", "fr");
+    const tamperedHmac = await launchUrl();
+    tamperedHmac.searchParams.set("hmac", "0".repeat(64));
+    const stale = await launchUrl({ timestamp: Math.floor(Date.now() / 1000) - 10 * 60 });
+    const otherShop = await launchUrl({ shop: "someone-else.myshopify.com" });
+    for (const url of [tamperedParam, tamperedHmac, stale, otherShop]) {
+      const { ctx, flush } = makeCtx();
+      const html = await (await worker.fetch(new Request(url), seed.env as any, ctx)).text();
+      assert.match(html, /Open this app from your Shopify admin/, url.search);
+      assert.doesNotMatch(html, /data-token|Nature Of Nature/, url.search);
+      await flush();
+    }
+    seed.sqlite.close();
+  });
+
+  it("serves the live fragment only for a valid, unexpired view token", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    mockStore({ "111": "Nature Of Nature" });
+    const { ctx, flush } = makeCtx();
+    const token = tokenFrom(await (await worker.fetch(new Request(await launchUrl()), seed.env as any, ctx)).text());
+    const fetchFragment = async (value: string | null) =>
+      worker.fetch(
+        new Request(`https://worker.example/admin/activity${value === null ? "" : `?token=${encodeURIComponent(value)}`}`),
+        seed.env as any,
+        ctx,
+      );
+
+    const ok = await fetchFragment(token);
+    assert.equal(ok.status, 200);
+    const fragment = await ok.text();
+    assert.match(fragment, /Reserved &quot;Nature Of Nature&quot;\./);
+    assert.doesNotMatch(fragment, /<html|<script|Updated/);
+    assert.equal(ok.headers.get("x-activity-version"), "9.2");
+    assert.equal(ok.headers.get("x-activity-time-zone"), "America/Toronto");
+
+    const [expiry, signature] = token.split(".");
+    const past = String(Date.now() - 1000);
+    const pastSigned = `${past}.${await hex(SECRET, `admin-activity:${SHOP}:${past}`)}`;
+    for (const bad of [null, "", "garbage", `${expiry}.${"0".repeat(64)}`, `${Number(expiry) + 1}.${signature}`, pastSigned]) {
+      const response = await fetchFragment(bad);
+      assert.equal(response.status, 401, String(bad));
+      assert.doesNotMatch(await response.text(), /Nature Of Nature/);
+    }
+
+    const realNow = Date.now;
+    Date.now = () => realNow() + 8 * 60 * 60 * 1000 + 1000;
+    try {
+      assert.equal((await fetchFragment(token)).status, 401);
+    } finally {
+      Date.now = realNow;
+    }
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("still renders when Shopify cannot name the records, using record numbers and UTC, and asks again on the next refresh", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    installShopifyFetchMock(() => ({ errors: [{ message: "Throttled" }] }));
+    const { ctx, flush } = makeCtx();
+    const { html, version, poll } = await openPage(seed, ctx);
+    assert.match(html, /Reserved &quot;Record 111&quot;\./);
+    assert.match(html, /Went to checkout with 3 reserved records\./);
+    assert.match(html, /<time datetime="[^"]+">\d{1,2}:\d{2}\s[AP]M UTC<\/time>/);
+    assert.match(html, /Reserved until \d{1,2}:\d{2}\s[AP]M UTC</);
+    assert.match(html, /<p class="notice">Shopify didn&#39;t answer, so records show by number and times are in UTC\.<\/p><section>/);
+    assert.match(html, /data-time-zone=""/);
+    assert.equal(version, "");
+    const response = await poll(version);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-activity-time-zone"), "");
+    assert.equal(response.headers.get("x-activity-version"), "");
+    assert.match(await response.text(), /Shopify didn&#39;t answer/);
+
+    mockStore({ "111": "Nature Of Nature" });
+    const recovered = await poll(version);
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.headers.get("x-activity-version"), "9.2");
+    assert.equal(recovered.headers.get("x-activity-time-zone"), "America/Toronto");
+    assert.match(await recovered.text(), /Reserved &quot;Nature Of Nature&quot;\./);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("shows an event type it does not know as a problem, with its raw name", async () => {
+    const seed = setup();
+    const id = seed.hold({ variant: "111", session: SESSION_A, status: "failed", createdAt: minutes(-3), expiresAt: minutes(7) });
+    seed.event(id, "mystery_event", "<b>bold</b> claim", minutes(-1));
+    seed.event(id, "toString", null, minutes(-2));
+    mockStore({ "111": "Nature Of Nature" });
+    const { ctx, flush } = makeCtx();
+    const html = await (await worker.fetch(new Request(await launchUrl()), seed.env as any, ctx)).text();
+    assert.match(html, /<li class="kind-problem">(?:(?!<\/li>).)*<span class="badge">Problem<\/span>/);
+    assert.match(html, /Unrecognized event &quot;mystery_event&quot; for &quot;Nature Of Nature&quot;\. &lt;b&gt;bold&lt;\/b&gt; claim\.</);
+    assert.match(html, /Unrecognized event &quot;toString&quot; for &quot;Nature Of Nature&quot;\.</);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("shows UTC times, without blaming Shopify, when the store's time zone is one the Worker does not know", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    const calls = installShopifyFetchMock((_query, variables) => ({
+      data: {
+        shop: { ianaTimezone: "Mars/Olympus_Mons" },
+        nodes: (variables.ids as string[]).map((id) => ({ id, title: "Default Title", product: { title: `Title ${id.split("/").pop()}` } })),
+      },
+    }));
+    const { ctx, flush } = makeCtx();
+    const { html, version, poll } = await openPage(seed, ctx);
+    assert.match(html, /Reserved &quot;Title 111&quot;\./);
+    assert.match(html, /<time datetime="[^"]+">\d{1,2}:\d{2}\s[AP]M UTC<\/time>/);
+    assert.doesNotMatch(html, /Shopify didn&#39;t answer/);
+    assert.match(html, /data-time-zone=""/);
+    assert.equal(version, "9.2");
+    const callsBefore = calls.length;
+    assert.equal((await poll(version)).status, 204);
+    assert.equal(calls.length, callsBefore);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("an idle refresh answers 204 without asking Shopify, and a new event brings the list back", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    const calls = mockStore({ "111": "Nature Of Nature", "555": "Live One" });
+    const { ctx, flush } = makeCtx();
+    const { version, poll } = await openPage(seed, ctx);
+    assert.equal(version, "9.2");
+
+    const callsBefore = calls.length;
+    const idle = await poll(version);
+    assert.equal(idle.status, 204);
+    assert.equal(idle.headers.get("cache-control"), "no-store");
+    assert.equal(await idle.text(), "");
+    assert.equal(calls.length, callsBefore);
+
+    for (const after of [undefined, "", "8.2", "9.1"]) {
+      const response = await poll(after);
+      assert.equal(response.status, 200, String(after));
+      assert.equal(response.headers.get("x-activity-version"), "9.2", String(after));
+    }
+
+    const live = seed.sqlite.prepare("SELECT id FROM holds WHERE variant_id = ?").get("gid://shopify/ProductVariant/555") as { id: string };
+    seed.event(live.id, "created", null, minutes(0));
+    const changed = await poll(version);
+    assert.equal(changed.status, 200);
+    assert.equal(changed.headers.get("x-activity-version"), "10.2");
+    assert.match(await changed.text(), /Reserved &quot;Live One&quot;\./);
+    assert.equal((await poll("10.2")).status, 204);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("a hold running out changes the version on its own", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    mockStore({ "555": "Live One" });
+    const { ctx, flush } = makeCtx();
+    const { version, poll } = await openPage(seed, ctx);
+    const response = await atTime(6 * 60_000, () => poll(version));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-activity-version"), "9.1");
+    assert.doesNotMatch(await response.text(), /Live One<\/span><span class="when">/);
+    await flush();
+    seed.sqlite.close();
+  });
+
+  it("renders the same rows the same way whatever the time", async () => {
+    const seed = setup();
+    seedTypicalDay(seed);
+    mockStore({ "111": "Nature Of Nature", "555": "Live One", "666": "Paying Now" });
+    const { ctx, flush } = makeCtx();
+    const { poll } = await openPage(seed, ctx);
+    const first = await (await poll()).text();
+    const later = await atTime(2 * 60_000, async () => (await poll()).text());
+    assert.match(first, /Live One/);
+    assert.equal(later, first);
+    await flush();
+    seed.sqlite.close();
   });
 });

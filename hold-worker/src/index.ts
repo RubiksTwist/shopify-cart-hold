@@ -1,3 +1,4 @@
+import { adminActivity, adminHome } from "./admin.ts";
 import { demoCatalog, demoInventory, resetDemo, testPage } from "./demo.ts";
 import { publicHold } from "./domain.ts";
 import {
@@ -6,6 +7,7 @@ import {
   createHold,
   handleDraftOrderWebhook,
   prepareCheckout,
+  readHold,
   reconcileAndArchive,
   resolveHold,
 } from "./holds.ts";
@@ -19,32 +21,6 @@ import {
 } from "./http.ts";
 import { findActiveHoldsBySession, findOwnedHold } from "./store.ts";
 import type { WorkerEnv } from "./types.ts";
-
-function statusPage(shopDomain: string): Response {
-  const html = `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Fusetron Hold Service</title>
-    <style>
-      body { font-family: system-ui, sans-serif; margin: 2rem; color: #1f2328; background: #f8f7f4; }
-      main { max-width: 36rem; background: #fff; border: 1px solid #e5e1d8; padding: 1.5rem; }
-      h1 { margin-top: 0; font-size: 1.25rem; }
-      p { margin: 0.5rem 0; line-height: 1.5; }
-      code { font-family: ui-monospace, monospace; }
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>Fusetron Hold Service</h1>
-      <p>The 10-minute cart reservation service is active for <code>${shopDomain}</code>.</p>
-      <p>Storefront requests are verified through Shopify App Proxy.</p>
-    </main>
-  </body>
-</html>`;
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
-}
 
 export default {
   async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
@@ -85,8 +61,9 @@ export default {
     }
 
     if (request.method === "GET" && path === "/" && !proxiedStorefrontRequest) {
-      return demoRoutesEnabled ? testPage() : statusPage(env.SHOPIFY_STORE_DOMAIN);
+      return demoRoutesEnabled ? testPage() : adminHome(url, env);
     }
+    if (request.method === "GET" && url.pathname === "/admin/activity") return adminActivity(url, env);
 
     if (demoRoutesEnabled) {
       if (request.method === "GET" && path === "/test") return testPage();
@@ -119,7 +96,7 @@ export default {
     if (holdMatch && sessionToken) {
       const hold = await findOwnedHold(env, holdMatch[1], sessionToken);
       if (!hold) return jsonResponse({ error: "Hold not found." }, 404, origin);
-      if (request.method === "GET" && !holdMatch[2]) return jsonResponse({ hold: publicHold(hold) }, 200, origin);
+      if (request.method === "GET" && !holdMatch[2]) return readHold(hold, env, origin);
       if (request.method === "POST" && holdMatch[2] === "checkout") return prepareCheckout(request, hold, env, origin);
       if (request.method === "POST" && holdMatch[2] === "release") return resolveHold(hold, env, "released", origin);
       if (request.method === "POST" && holdMatch[2] === "complete" && demoRoutesEnabled) {

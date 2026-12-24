@@ -1,44 +1,81 @@
-# Fusetron 10-minute record hold
+# Shopify 10-minute cart hold
 
-A shopper on www.fusetronsound.com can reserve a record tagged `on-hold` for 10 minutes. The reserved copy is held by a Shopify Draft Order, shown in the cart drawer with a countdown, and checked out together with the shopper's ordinary cart lines.
+A Shopify app that reserves a rare item for 10 minutes once a shopper adds it to the cart. While the hold lasts, nobody else can buy that copy, and the cart drawer shows the shopper a countdown.
 
-This is a custom app for one store. It is not built to be installed on other stores.
+I built it at the request of Fusetron Sound, a record store that sells one-off copies. It runs on their storefront today.
 
-## How it fits together
+![The cart drawer on Fusetron's live store. A CD held for the shopper shows "Reserved for 10:00 minutes" and a "Release reservation" link, below an ordinary LP line.](docs/images/live-cart-drawer.png)
 
-| Part | Where | What it does |
-| --- | --- | --- |
-| Theme app extension | `extensions/fusetron-hold/` | The `Cart hold service` app embed. Intercepts Add to cart for `on-hold` products, draws the reserved line and timer in the cart drawer, and hands off to checkout. |
-| App Proxy | `/apps/hold-reservation/*` on the storefront | Shopify signs each storefront request and forwards it to the Worker. |
-| Hold Worker | `hold-worker/` | Cloudflare Worker `fusetron-hold-test`. Verifies the proxy signature, records holds in D1 `fusetronsound`, and creates, updates and deletes the Draft Orders. A cron runs every 5 minutes to expire holds. |
-| Theme patch | `theme-patches/` | The two cart-drawer changes made to the store's theme. See its README. |
-| Admin app | `app/` | The Shopify template's React Router admin app. It is not deployed. The app's URL in Shopify points at the Worker, which shows a status page. |
+*The live store's cart drawer on 2026-11-22. The held CD has its own line and timer. The LP is an ordinary cart line.*
 
-The Shopify app is **Fusetron Draft Holds - Test**, configured by `shopify.app.test.toml`. Pass `--config shopify.app.test.toml` to every Shopify CLI command.
+## Why a normal Shopify cart is not enough
+
+A Shopify cart does not reserve stock. Two shoppers can have the last copy in their carts at once, and whoever pays first gets it. The other shopper finds out at checkout.
+
+Shopify Draft Orders can reserve stock until a set time. This app uses that feature. A held unit moves from **available** to **reserved** in Shopify's inventory, so the store's stock counts stay true and the normal checkout can't sell that copy to anyone else. [docs/SHOPIFY_HOLD_FINDINGS.md](docs/SHOPIFY_HOLD_FINDINGS.md) records the test that led to this choice.
+
+## How it works
+
+1. The theme app extension loads a storefront script on every page. On a product tagged `on-hold`, the script asks the hold service whether the copy is free. If it isn't, the **Add to cart** button reads **Sold out**.
+2. When the shopper adds a tagged product, the script sends the request to `/apps/hold-reservation` on the store's own domain. Shopify's App Proxy signs the request and forwards it to a Cloudflare Worker.
+3. The Worker checks the signature, records the hold in Cloudflare D1, and adds the item to that shopper's Draft Order, with a reservation deadline. Each shopper has one Draft Order for all of their holds.
+4. The cart drawer shows the held item as its own line, with a timer. Ordinary products stay in Shopify's normal cart.
+5. At checkout, the Worker puts the held items and the ordinary cart lines on the Draft Order and sends the shopper to its checkout.
+6. A cron job runs every 5 minutes and releases expired holds. A shopper who started paying before the deadline gets 10 more minutes.
+
+The Shopify admin page for the app shows the items held right now and the latest 200 reservation events.
+
+## Problems the app handles
+
+[CHANGELOG.md](CHANGELOG.md) describes each fix in full. The main ones:
+
+- Two shoppers press **Add to cart** on the last copy at the same moment. Exactly one gets the hold.
+- Two requests from the same shopper arrive at once and would overwrite the shared Draft Order. A per-shopper lock in D1 makes them take turns.
+- A request is cut off after Shopify creates the Draft Order. The Worker finds the orphaned Draft Order by its tag and deletes it.
+- A Shopify call times out during a release. The hold stops counting as reserved, and the next cron pass finishes the release from D1.
+- The deadline passes while the shopper is paying. The Draft Order is kept for a grace period, so the payment goes through.
+
+## Security
+
+- Storefront requests, admin launches, and webhooks are each checked against Shopify's HMAC signature. The check uses the app secret, a 5-minute timestamp window, and a constant-time compare.
+- A request that reaches the Worker without passing through the App Proxy gets `401`.
+- A shopper can read and change only their own holds.
+- No Shopify credential lives in the repository or the browser. The Worker gets a short-lived Admin API token with the client credentials grant.
 
 ## Tests
 
 ```sh
-cd hold-worker && npm ci && npm test && npm run typecheck
-npm run test:cart-hold   # at the repo root, needs no install
+cd hold-worker
+npm install
+npm test
+npm run typecheck
+cd ..
+npm run test:cart-hold
 ```
 
-CI runs both on every pull request.
+The Worker suite has 97 tests and the storefront suite has 14 (counted at v1.5.0 with the commands above). `.claude/skills/verify-fusetron-hold/` holds Playwright journeys that drive a live store through reserve, release, checkout, and last-copy races.
 
-## Releasing and verifying
+## Use it on your own store
 
-- [RELEASING.md](RELEASING.md) covers versions, deploys and rollbacks. Never deploy from uncommitted or untagged code.
-- [CHANGELOG.md](CHANGELOG.md) records what each version changed and what is deployed.
-- `verification/cart-test-matrix.md` lists every cart and checkout case and its latest live result.
-- The `verify-fusetron-hold` skill in `.claude/skills/` drives the live store to prove a deploy works.
+The app is not an App Store listing. It is code that you deploy for one store, as a custom app in your own Shopify organization. You need a Cloudflare account and the Shopify CLI. [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md) lists the steps and what you must change.
 
-## Known limits
+Know these limits before you start:
 
-- A shopper can reserve up to 10 distinct records, one copy each.
-- The cart drawer total can differ from the checkout total when a discount applies. The drawer's total comes from the native cart, which discounts only the ordinary lines. Checkout discounts the whole order (matrix case O13).
-- Shipping amounts, Make Offer, subscriptions and accelerated checkout are untested with a reserved record. See the matrix.
-- The storefront script finds cart lines by Dawn and Horizon class names. Other themes need their own integration.
+- The cart drawer code targets the Dawn theme and themes built on it. On other themes, the held items appear in a plain **Reserved items** panel at the top of the main content, not inside the drawer.
+- Fusetron's theme needed two small edits to its cart drawer. [theme-patches/](theme-patches/) has them. Your theme may need the same edits.
+- The storefront text talks about records. Change it in `extensions/fusetron-hold/` for other products.
 
-## Background notes
+## Repository layout
 
-`docs/` holds the September 2026 research and implementation plans. They describe the design as it was planned, not as it runs now. Where they disagree with the code or this README, the code is right.
+| Path | What it holds |
+| --- | --- |
+| `hold-worker/` | The Cloudflare Worker: routes, hold logic, D1 store, Shopify calls, admin page, and migrations. |
+| `extensions/fusetron-hold/` | The theme app extension: the storefront script, styles, and the app embed. |
+| `theme-patches/` | The cart drawer edits made to Fusetron's theme. |
+| `verification/` | The test matrix and the decision log. |
+| `docs/` | The research and design notes written before the build. |
+| `app/`, `prisma/` | Leftovers from the Shopify app template. Nothing here is deployed. |
+
+## License
+
+MIT. See [LICENSE.md](LICENSE.md).

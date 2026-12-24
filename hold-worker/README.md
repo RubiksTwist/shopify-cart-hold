@@ -22,17 +22,23 @@ Never put a Shopify credential in this repository or in a browser.
 
 ## Admin API token
 
-The Worker gets an Admin API token from Shopify with the client credentials grant (`client_id` and `client_secret`). It keeps the token in memory, gets a new one a minute before it expires, and retries a call once after a 401 with a fresh token. Nothing about the token is stored in D1. See [the authentication runbook](PRODUCTION_AUTH_RUNBOOK.md) for what to do when Shopify rejects it.
+The Worker gets an Admin API token from Shopify with the client credentials grant (`client_id` and `client_secret`). It keeps the token in memory, gets a new one a minute before it expires, and retries a call once after a 401 with a fresh token. A request waits up to 2 seconds for a token another request is fetching, then fetches its own. Nothing about the token is stored in D1. See [the authentication runbook](PRODUCTION_AUTH_RUNBOOK.md) for what to do when Shopify rejects it.
 
 ## Holds
 
 - A hold lasts 10 minutes. A shopper can hold up to 10 distinct records, one copy each.
 - All of one shopper's holds share one Draft Order. Requests that change it take turns through a per-shopper lock in D1.
-- Checkout sends every active hold plus the shopper's ordinary cart lines to that Draft Order and returns its invoice URL.
+- Checkout sends every active hold plus the shopper's ordinary cart lines to that Draft Order and returns its invoice URL. It answers 409 and names any ordinary item Shopify has too few copies of. Copies the shopper's own unpaid Draft Orders reserve count as theirs. Checkouts across all shoppers take turns from that stock read to the Draft Order write, so two can't both get the last copy.
+- Reserving or releasing a record rewrites the Draft Order from its held records plus the ordinary items an earlier Checkout put there.
+- `GET /holds/:id` also returns `checkout`: `open`, `closed`, or `paid` with the order's items. The storefront uses it to take only bought items out of the cart.
 - Releasing a hold removes its line from the Draft Order, or deletes the Draft Order when it was the last line.
 - Shopify reserves the copy until 30 minutes past the shopper's deadline. The cron runs every 5 minutes and deletes an expired Draft Order before Shopify would free the copy. A Draft Order whose checkout has started gets 10 extra minutes.
 
 `CHANGELOG.md` at the repo root explains why each of these rules exists.
+
+## Admin activity page
+
+Opened from the Shopify admin, the app shows the Worker's reservation activity page (`src/admin.ts`). It lists the records held now and the newest 200 events, and only for a launch whose `hmac` Shopify signed. `GET /admin/activity` refreshes it with a token that lasts 8 hours.
 
 ## Record retention
 

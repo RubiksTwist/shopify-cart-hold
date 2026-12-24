@@ -34,5 +34,3 @@ After recovery, add one `on-hold` record to an incognito cart on the storefront,
 ## History
 
 On 2026-09-18 the development demo returned `Shopify returned HTTP 401` from `GET /demo/inventory`. The Worker then held one static `SHOPIFY_ADMIN_ACCESS_TOKEN` secret with no way to renew it, and the token had expired. The Worker has since moved to the client credentials grant above, which renews tokens itself.
-
-The live Worker still has a `SHOPIFY_REFRESH_TOKEN` secret from an intermediate design. The current code does not read it.

@@ -2,6 +2,53 @@
 
 Each version is a Git tag on `main` and matches exactly one deployment of the hold Worker and the theme extension. See [RELEASING.md](RELEASING.md) for how a version is cut and deployed. This file replaces the Shopify app template's changelog. For the template's history, see the upstream template repository.
 
+## v1.5.1 — 2026-12-24
+
+Deployed: Worker `3c12c5bb-0fee-49ae-9acb-5180fc67329d` (`fusetron-hold-test`), 2026-12-24, cron `*/5 * * * *`. Theme extension unchanged: `fusetron-draft-holds-test-29`. No D1 migration.
+
+- **Two shoppers can't both check out the last copy.** Two shoppers who clicked Checkout at the same moment on the last copy of an item both read 1 in stock before either order reserved it, so both got it. Checkouts now take turns from the stock read to the order update, and the second shopper sees "Not enough left in stock: …".
+- A checkout that waits more than 4 seconds for its turn answers "Checkout is busy. Please click Checkout again in a moment."
+
+Rolling back: Worker only, to v1.5.0's `4efddffa-468b-4d6d-831a-4ab0368bd1ef`.
+
+## v1.5.0 — 2026-12-22
+
+Deployed: Worker `4efddffa-468b-4d6d-831a-4ab0368bd1ef` (`fusetron-hold-test`), 2026-12-22, cron `*/5 * * * *`. Theme extension `fusetron-draft-holds-test-29`, 2026-12-22. No D1 migration.
+
+- **Checkout refuses items that are out of stock.** A Draft Order can reserve more than Shopify has, so checkout could sell an ordinary item with no copy left, including one another shopper had reserved. Checkout now says "Not enough left in stock: …. Please update your cart and try again." Copies the shopper's own unpaid orders reserve still count as theirs. Items Shopify sells without stock are not checked.
+- **Ordinary items stay on the order.** Reserving or releasing a record after clicking Checkout used to drop the shopper's ordinary items from the open order. They now stay, with their gift notes.
+- **Only bought items leave the cart.** After an order, the storefront used to clear the whole cart, including items added after clicking Checkout. It now asks the Worker what the paid order contained and takes out exactly that.
+- **One visitor leaving no longer holds up others.** If a visitor left while the Worker was fetching a Shopify token, everyone waiting on that token timed out. A request now waits up to 2 seconds, then fetches its own.
+- `GET /holds/:id` also returns `checkout`, which is `open`, `closed`, or `paid` with the order's items.
+
+Rolling back: roll back the theme extension before the Worker. The v1.5.0 storefront script needs `checkout` from the Worker, and without it bought items stay in the cart.
+
+Known limits:
+
+- Two shoppers who click Checkout within milliseconds on the same last copy can still both get it.
+- An ordinary item the shopper once tried to reserve still drops off the order when another record is reserved or released.
+
+## v1.4.0 — 2026-11-25
+
+Deployed: Worker `6372f531-a5ad-4909-a596-c035ba08cfb5` (`fusetron-hold-test`), 2026-11-25, cron `*/5 * * * *`. Theme extension unchanged: `fusetron-draft-holds-test-28`. No D1 migration.
+
+- **Reservation activity in the Shopify admin.** Opening the app in Shopify admin used to show only a static status card. It now lists the records held right now, each with the time it is held until (`Reserved until 3:58 PM`, or `At checkout, held until 4:08 PM`), and the newest 200 reservation events in plain English, such as `Reserved "Record Title".`, `Went to checkout with 3 reserved records.` and `"Record Title" is back on sale. The 10-minute timer ran out.` Events are grouped under their full date in the store's timezone, and each names its shopper (`Shopper 3609`) and Draft Order.
+- The page checks for new activity every 15 seconds while the tab is visible, and loads the full list only when something changed. It shows when it last checked.
+- The page shows activity only when Shopify admin opened it: the Worker checks the launch request's `hmac`, shop and timestamp. A direct visit to the Worker's URL shows the old status text and "Open this app from your Shopify admin to see reservation activity."
+- New Worker route `GET /admin/activity?token=…&after=…` serves the refreshed list, or `204 No Content` when nothing changed since the version in `after`. The token comes with the page and lasts 8 hours. After that the page says "Reopen the app from your Shopify admin to keep this updating."
+- If Shopify doesn't answer, the page still loads. It names records by number, shows times in UTC, and asks Shopify again at every check until it answers.
+
+Known limit:
+
+- A record renamed in Shopify, or a changed store timezone, shows on the page at the next reservation event or when the app is reopened.
+
+## v1.3.0 — 2026-11-24
+
+Deployed: theme extension `fusetron-draft-holds-test-28`, 2026-11-24. Worker unchanged: `91d88377-a8b7-44a7-9e7a-6633967e37f7`. An earlier, never-released app version tagged `v1.3.0` was built from the same commit; see `RELEASING.md` for why it could not be released.
+
+- **Quick View skipped the reservation.** Adding an `on-hold` record from the Quick View app's popup put it in Shopify's ordinary cart with no hold and no timer (matrix case C25). The popup's Add to cart now reserves the record like the product page does. The popup closes and the cart drawer shows the reservation and its timer. If another shopper holds the copy, the popup's button reads "Sold out". Quick View adds ordinary records exactly as before.
+- A quantity other than 1 on an `on-hold` product page now shows "Rare items can be reserved one at a time." The click used to do nothing.
+
 ## v1.2.0 — 2026-11-23
 
 Deployed: Worker `91d88377-a8b7-44a7-9e7a-6633967e37f7` (`fusetron-hold-test`), 2026-11-23, cron `*/5 * * * *`. Theme extension unchanged: `fusetron-draft-holds-test-26`. Needs D1 migration `0005_session_locks.sql`, applied before the Worker.

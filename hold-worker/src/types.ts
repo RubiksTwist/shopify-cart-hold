@@ -21,6 +21,15 @@ export type HoldStatus =
 
 export type ResolvableHoldStatus = "released" | "expired" | "completed";
 
+export type HoldEventType =
+  | ResolvableHoldStatus
+  | "created"
+  | "checkout_prepared"
+  | "release_pending"
+  | "failed"
+  | "orphan_draft_deleted"
+  | "orphan_draft_cleanup_failed";
+
 export type ShopifyAccessToken = { value: string; expiresAt: number };
 
 export type Hold = {
@@ -35,6 +44,25 @@ export type Hold = {
   expires_at: string | null;
   released_at: string | null;
   last_error: string | null;
+};
+
+export type ActivityRow = {
+  id: number;
+  event_type: string;
+  details: string | null;
+  created_at: string;
+  variant_id: string;
+  session_hash: string;
+  draft_order_name: string | null;
+  checkout_started_at: string | null;
+};
+
+export type HeldRow = {
+  variant_id: string;
+  session_hash: string;
+  draft_order_name: string | null;
+  expires_at: string;
+  draft_checkout_deadline: string | null;
 };
 
 export type PublicHold = {
@@ -53,6 +81,10 @@ export type CartLineInput = {
   key?: string;
   properties?: Record<string, unknown> | null;
 };
+// What became of the Draft Order a hold was on.
+export type CheckoutOutcome =
+  | { status: "open" | "closed" }
+  | { status: "paid"; items: Array<{ variantId: string; quantity: number }> };
 export type NormalizedCartLine = {
   variantId: string;
   quantity: number;
@@ -79,6 +111,33 @@ export type DraftOrderNode = {
   reserveInventoryUntil: string | null;
   status: string;
   ready?: boolean;
+};
+
+export type DraftOrderLinesResponse = {
+  data?: {
+    draftOrder?: {
+      status: string;
+      lineItems: {
+        nodes: Array<{
+          quantity: number;
+          variant: { id: string } | null;
+          customAttributes: Array<{ key: string; value: string | null }>;
+        }>;
+      };
+    } | null;
+  };
+};
+
+export type CheckoutStockResponse = {
+  data?: {
+    nodes?: Array<{
+      id: string;
+      inventoryQuantity: number | null;
+      inventoryPolicy: "DENY" | "CONTINUE";
+      product: { title: string };
+      inventoryItem: { tracked: boolean };
+    } | null>;
+  };
 };
 
 export type DraftOrderResponse = {

@@ -15,7 +15,9 @@ import {
   completeDraftOrder,
   createDraftOrder,
   deleteDraftOrder,
+  fetchDraftLines,
   fetchDraftOrder,
+  fetchStock,
   fetchVariantForEligibility,
   findOpenDraftOrderIdsByTag,
   holdDraftTag,
@@ -33,8 +35,10 @@ import {
   findHoldByIdempotencyKey,
   findHoldsByDraftOrderId,
   findLiveHoldBySessionVariant,
+  findOpenDraftOrderIdsBySessionHash,
   findReleaseRequestedHolds,
   findStaleCreatingHolds,
+  findVariantIdsBySessionHash,
   insertCreatingHold,
   markHoldCheckoutStarted,
   markHoldCompleted,
@@ -46,7 +50,7 @@ import {
   tryLockSession,
   unlockSession,
 } from "./store.ts";
-import type { CartLineInput, DraftOrderNode, Hold, NormalizedCartLine, ResolvableHoldStatus, WorkerEnv } from "./types.ts";
+import type { CartLineInput, CheckoutOutcome, DraftOrderNode, Hold, NormalizedCartLine, ResolvableHoldStatus, WorkerEnv } from "./types.ts";
 
 const READY_POLL_ATTEMPTS = 8;
 const READY_POLL_DELAY_MS = 300;
@@ -190,10 +194,8 @@ async function reserveOnSessionDraft(
   let createdDraftId: string | null = null;
   try {
     if (sharedDraft?.draft_order_id) {
-      const mergedLineItems: NormalizedCartLine[] = [
-        ...existingSessionHolds.map((candidate) => ({ variantId: candidate.variant_id, quantity: 1 })),
-        { variantId, quantity: 1 },
-      ];
+      const heldVariantIds = [...existingSessionHolds.map((candidate) => candidate.variant_id), variantId];
+      const mergedLineItems = await sharedDraftLines(env, sharedDraft.draft_order_id, sessionHash, heldVariantIds);
       const updatedDraft = await updateDraftOrder(env, sharedDraft.draft_order_id, mergedLineItems, expiresAt);
       const hold = await activateHold(env, {
         holdId,
@@ -203,7 +205,7 @@ async function reserveOnSessionDraft(
         expiresAt,
       });
       if (!hold) {
-        await restoreSharedDraft(env, sharedDraft.draft_order_id, holdId);
+        await restoreSharedDraft(env, sharedDraft.draft_order_id, holdId, sessionHash);
         return tookTooLongResponse(sessionToken, origin);
       }
       await recordEvent(env, holdId, "created", JSON.stringify({ draftOrderId: updatedDraft.id, sharedDraft: true }));
@@ -237,10 +239,31 @@ async function reserveOnSessionDraft(
       await markHoldFailed(env, holdId, message);
       await recordEvent(env, holdId, "failed", message);
       if (createdDraftId) await deleteCreatedDraft(env, holdId, createdDraftId);
-      else if (sharedDraft?.draft_order_id) await restoreSharedDraft(env, sharedDraft.draft_order_id, holdId);
+      else if (sharedDraft?.draft_order_id) await restoreSharedDraft(env, sharedDraft.draft_order_id, holdId, sessionHash);
     }
     return jsonResponse({ error: "Shopify could not create the hold. No checkout link was issued." }, 502, origin);
   }
+}
+
+export async function readHold(hold: Hold, env: WorkerEnv, origin?: string): Promise<Response> {
+  try {
+    return jsonResponse({ hold: publicHold(hold), checkout: await checkoutOutcome(env, hold) }, 200, origin);
+  } catch (error) {
+    await recordHoldError(env, hold.id, errorText(error));
+    return jsonResponse({ error: "Your order could not be read yet. Please try again." }, 502, origin);
+  }
+}
+
+// Asks every hold on the Draft Order, because a shopper can release one record and
+// still pay for the others.
+async function checkoutOutcome(env: WorkerEnv, hold: Hold): Promise<CheckoutOutcome> {
+  const holds = hold.draft_order_id ? await findHoldsByDraftOrderId(env, hold.draft_order_id) : [hold];
+  if (hold.draft_order_id && holds.some((candidate) => candidate.status === "completed")) {
+    const { lines } = await fetchDraftLines(env, hold.draft_order_id);
+    return { status: "paid", items: lines.map(({ variantId, quantity }) => ({ variantId, quantity })) };
+  }
+  const open = holds.some((candidate) => ["creating", "active", "release_requested"].includes(candidate.status));
+  return { status: open ? "open" : "closed" };
 }
 
 export async function prepareCheckout(request: Request, hold: Hold, env: WorkerEnv, origin?: string): Promise<Response> {
@@ -276,7 +299,24 @@ async function prepareCheckoutOnDraft(request: Request, hold: Hold, env: WorkerE
   }
 
   try {
-    const updated = await updateDraftOrder(env, hold.draft_order_id, lineItems, hold.expires_at, input.note ?? undefined);
+    const ordinaryItems = lineItems.filter((line) => !heldVariantIds.includes(line.variantId));
+    const draftOrderId = hold.draft_order_id;
+    const expiresAt = hold.expires_at;
+    // Shopify reserves the copies when the update returns. Until then another shopper's
+    // checkout would read the same stock, so checkouts take turns from read to write.
+    const updated = await withSessionLock<DraftOrderNode | Response>(
+      env,
+      CHECKOUT_STOCK_LOCK,
+      () => jsonResponse({ error: "Checkout is busy. Please click Checkout again in a moment." }, 423, origin),
+      async () => {
+        const missing = await outOfStockTitles(env, hold.session_hash, ordinaryItems);
+        if (missing.length) {
+          return jsonResponse({ error: `Not enough left in stock: ${missing.join(", ")}. Please update your cart and try again.` }, 409, origin);
+        }
+        return updateDraftOrder(env, draftOrderId, lineItems, expiresAt, input.note ?? undefined);
+      },
+    );
+    if (updated instanceof Response) return updated;
     const readyDraft = await waitForDraftOrderReady(env, updated);
     if (!readyDraft?.invoiceUrl) {
       await recordHoldError(env, hold.id, "Draft Order invoice was not ready after polling.");
@@ -300,6 +340,27 @@ async function prepareCheckoutOnDraft(request: Request, hold: Hold, env: WorkerE
     await recordHoldError(env, hold.id, message);
     return jsonResponse({ error: "Shopify could not prepare secure checkout. Please try again." }, 502, origin);
   }
+}
+
+// The items Shopify can't cover, by title. Shopify lets a Draft Order reserve more
+// than is in stock, so without this checkout would sell a copy another shopper holds.
+async function outOfStockTitles(env: WorkerEnv, sessionHash: string, items: NormalizedCartLine[]): Promise<string[]> {
+  if (!items.length) return [];
+  const stock = await fetchStock(env, items.map((item) => item.variantId));
+  const available = (variantId: string) => stock.get(variantId)?.available ?? 0;
+  const short = items.filter((item) => available(item.variantId) < item.quantity);
+  if (!short.length) return [];
+
+  // The missing copies may be the shopper's own: an earlier click on Checkout
+  // reserved them, on this Draft Order or on one whose checkout ran out of time.
+  const draftOrderIds = await findOpenDraftOrderIdsBySessionHash(env, sessionHash);
+  const drafts = await Promise.all(draftOrderIds.map((id) => fetchDraftLines(env, id)));
+  const own = drafts.flatMap((draft) => (draft.paid ? [] : draft.lines));
+  const reservedByShopper = (variantId: string) =>
+    own.filter((line) => line.variantId === variantId).reduce((total, line) => total + line.quantity, 0);
+  return short
+    .filter((item) => available(item.variantId) + reservedByShopper(item.variantId) < item.quantity)
+    .map((item) => stock.get(item.variantId)?.title ?? "an item that is no longer sold");
 }
 
 export async function handleDraftOrderWebhook(
@@ -396,7 +457,7 @@ async function resolveHoldOnDraft(
       await updateDraftOrder(
         env,
         hold.draft_order_id,
-        remainingHolds.map((candidate) => ({ variantId: candidate.variant_id, quantity: 1 })),
+        await sharedDraftLines(env, hold.draft_order_id, hold.session_hash, remainingHolds.map((candidate) => candidate.variant_id)),
         remainingExpiresAt,
       );
     } else {
@@ -486,6 +547,8 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 const isTimeout = (error: unknown) => error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 
 const SESSION_LOCK_RETRY_MS = 100;
+// A key in session_locks that no session hash can take.
+const CHECKOUT_STOCK_LOCK = "checkout-stock";
 
 // Checkout just rewrote this Draft Order from its active holds, so a release still
 // pending on it is done. Finishing it later would rewrite the draft again and drop
@@ -502,13 +565,13 @@ async function settlePendingReleases(env: WorkerEnv, draftOrderId: string): Prom
 // lines on every update, so two requests writing one shopper's draft at once can
 // drop a held record or keep a released one. onBusy answers when the lock does not
 // come free within SESSION_LOCK_WAIT_MS.
-async function withSessionLock(
+async function withSessionLock<T = Response>(
   env: WorkerEnv,
   sessionHash: string,
-  onBusy: () => Response | Promise<Response>,
-  fn: () => Promise<Response>,
+  onBusy: () => T | Promise<T>,
+  fn: () => Promise<T>,
   waitMs = SESSION_LOCK_WAIT_MS,
-): Promise<Response> {
+): Promise<T> {
   const token = crypto.randomUUID();
   const giveUpAt = Date.now() + waitMs;
   while (!(await tryLockSession(env, sessionHash, token, SESSION_LOCK_LEASE_MS))) {
@@ -534,10 +597,25 @@ async function deleteCreatedDraft(env: WorkerEnv, holdId: string, draftOrderId: 
   }
 }
 
-// Rebuilds a shared Draft Order from the holds active on it now, so a line this Add
+// The lines to write to a shared Draft Order: the records held on it, then the cart
+// items an earlier Checkout put there. A line for any other record this shopper has
+// tried to reserve is dropped, because it could be left over from an Add that failed.
+async function sharedDraftLines(
+  env: WorkerEnv,
+  draftOrderId: string,
+  sessionHash: string,
+  heldVariantIds: string[],
+): Promise<NormalizedCartLine[]> {
+  const records = new Set(await findVariantIdsBySessionHash(env, sessionHash));
+  const { lines } = await fetchDraftLines(env, draftOrderId);
+  const cartItems = lines.filter((line) => !records.has(line.variantId));
+  return [...heldVariantIds.map((variantId) => ({ variantId, quantity: 1 })), ...cartItems];
+}
+
+// Rebuilds a shared Draft Order around the holds active on it now, so a line this Add
 // added never reserves stock without a hold behind it, and lines that other holds
 // added or released meanwhile stay as D1 records them.
-async function restoreSharedDraft(env: WorkerEnv, draftOrderId: string, holdId: string): Promise<void> {
+async function restoreSharedDraft(env: WorkerEnv, draftOrderId: string, holdId: string, sessionHash: string): Promise<void> {
   try {
     const remaining = (await findActiveHoldsByDraftOrderId(env, draftOrderId)).filter(
       (candidate) => candidate.id !== holdId && candidate.expires_at && Date.parse(candidate.expires_at) > Date.now(),
@@ -546,7 +624,7 @@ async function restoreSharedDraft(env: WorkerEnv, draftOrderId: string, holdId: 
       await updateDraftOrder(
         env,
         draftOrderId,
-        remaining.map((candidate) => ({ variantId: candidate.variant_id, quantity: 1 })),
+        await sharedDraftLines(env, draftOrderId, sessionHash, remaining.map((candidate) => candidate.variant_id)),
         remaining[0].expires_at!,
       );
     } else {
