@@ -300,11 +300,23 @@ async function prepareCheckoutOnDraft(request: Request, hold: Hold, env: WorkerE
 
   try {
     const ordinaryItems = lineItems.filter((line) => !heldVariantIds.includes(line.variantId));
-    const missing = await outOfStockTitles(env, hold.session_hash, ordinaryItems);
-    if (missing.length) {
-      return jsonResponse({ error: `Not enough left in stock: ${missing.join(", ")}. Please update your cart and try again.` }, 409, origin);
-    }
-    const updated = await updateDraftOrder(env, hold.draft_order_id, lineItems, hold.expires_at, input.note ?? undefined);
+    const draftOrderId = hold.draft_order_id;
+    const expiresAt = hold.expires_at;
+    // Shopify reserves the copies when the update returns. Until then another shopper's
+    // checkout would read the same stock, so checkouts take turns from read to write.
+    const updated = await withSessionLock<DraftOrderNode | Response>(
+      env,
+      CHECKOUT_STOCK_LOCK,
+      () => jsonResponse({ error: "Checkout is busy. Please click Checkout again in a moment." }, 423, origin),
+      async () => {
+        const missing = await outOfStockTitles(env, hold.session_hash, ordinaryItems);
+        if (missing.length) {
+          return jsonResponse({ error: `Not enough left in stock: ${missing.join(", ")}. Please update your cart and try again.` }, 409, origin);
+        }
+        return updateDraftOrder(env, draftOrderId, lineItems, expiresAt, input.note ?? undefined);
+      },
+    );
+    if (updated instanceof Response) return updated;
     const readyDraft = await waitForDraftOrderReady(env, updated);
     if (!readyDraft?.invoiceUrl) {
       await recordHoldError(env, hold.id, "Draft Order invoice was not ready after polling.");
@@ -535,6 +547,8 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 const isTimeout = (error: unknown) => error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 
 const SESSION_LOCK_RETRY_MS = 100;
+// A key in session_locks that no session hash can take.
+const CHECKOUT_STOCK_LOCK = "checkout-stock";
 
 // Checkout just rewrote this Draft Order from its active holds, so a release still
 // pending on it is done. Finishing it later would rewrite the draft again and drop
@@ -551,13 +565,13 @@ async function settlePendingReleases(env: WorkerEnv, draftOrderId: string): Prom
 // lines on every update, so two requests writing one shopper's draft at once can
 // drop a held record or keep a released one. onBusy answers when the lock does not
 // come free within SESSION_LOCK_WAIT_MS.
-async function withSessionLock(
+async function withSessionLock<T = Response>(
   env: WorkerEnv,
   sessionHash: string,
-  onBusy: () => Response | Promise<Response>,
-  fn: () => Promise<Response>,
+  onBusy: () => T | Promise<T>,
+  fn: () => Promise<T>,
   waitMs = SESSION_LOCK_WAIT_MS,
-): Promise<Response> {
+): Promise<T> {
   const token = crypto.randomUUID();
   const giveUpAt = Date.now() + waitMs;
   while (!(await tryLockSession(env, sessionHash, token, SESSION_LOCK_LEASE_MS))) {
