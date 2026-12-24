@@ -15,7 +15,8 @@ Worker `4efddffa-468b-4d6d-831a-4ab0368bd1ef` and extension `fusetron-draft-hold
 - **One live reservation** (`2026-12-22T23-00-15Z-mixed-checkout`, new Worker with extension `test-28`): JLIAT was reserved with N in the cart. Shopify's checkout page opened with both items, $48.00. The release answered 200 and the record was available again. Nothing was paid.
 - **One check in that run failed, and the check was wrong.** It expected a refusal for 25 copies of N. Shopify does not track stock for N, so checkout was right to allow them.
 - **After an order** (`2026-12-22T23-07-43Z-after-deploy`): for a released order, the live page forgot the checkout and left the cart alone. With a simulated `paid` answer for 1 copy, it took 1 of 2 copies out of the cart. No real paid order was tested.
-- **Not seen live:** the out-of-stock refusal on a record Shopify tracks, and ordinary items kept on the order when a second record is reserved or released. Both pass in the Worker tests, which mock Shopify.
+- **Out-of-stock refusal** (`2026-12-23T00-54-55Z-mixed-checkout`, 7:55 PM ET on 2026-12-22): with JLIAT reserved, checkout refused 2 copies of GATE, which has 1, and named it. JLIAT was released and is available again. Nothing was paid.
+- **Not seen live:** ordinary items kept on the order when a second record is reserved or released. It passes in the Worker tests, which mock Shopify.
 
 Tests: 97 Worker and 14 storefront.
 
