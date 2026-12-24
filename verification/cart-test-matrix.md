@@ -8,6 +8,16 @@ Fixtures: R is GATE - The Numbers, variant 45065195421915, $23. N is INSTANT - I
 
 ## Latest deployed results
 
+Worker `3c12c5bb-0fee-49ae-9acb-5180fc67329d` (v1.5.1) is deployed with extension `fusetron-draft-holds-test-29` (unchanged), on 2026-12-24 at 9:44 AM ET. No D1 migration. Checkouts take turns from the stock read to the Draft Order write, so two shoppers can't both check out the last copy.
+
+- **Service guards** (`2026-12-24T14-45-06Z-service-guards`): all 8 checks passed on the new Worker.
+- **Stock drops at once** (`2026-12-24T14-45-11Z-stock-drop`, one live reservation): with JLIAT reserved, checkout with GATE's only copy answered 200, and 836 ms later a checkout for 2 copies was refused by name. That refusal needs Shopify's count to show the first reservation already (0 left plus the shopper's 1 is less than 2). JLIAT was released, and JLIAT and GATE both read available again. Nothing was paid.
+- **Not seen live:** two shoppers clicking Checkout at the same moment. It passes in the Worker tests, which mock Shopify.
+
+Tests: 98 Worker and 14 storefront.
+
+### Previous: Worker `4efddffa` (v1.5.0) + extension `test-29`
+
 Worker `4efddffa-468b-4d6d-831a-4ab0368bd1ef` and extension `fusetron-draft-holds-test-29` (both v1.5.0) are deployed, on 2026-12-22. No D1 migration.
 
 - **Served code:** the uploaded Worker bundle is byte-identical to a build of tag `v1.5.0`. `cart-hold.js` and `cart-hold-core.js` on the CDN are byte-identical to the tag.
