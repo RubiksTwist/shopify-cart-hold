@@ -4,7 +4,7 @@ Each version is a Git tag on `main` and matches exactly one deployment of the ho
 
 ## v1.5.1 — 2026-12-24
 
-Deployed: Worker `<pending>` (`fusetron-hold-test`), 2026-12-24, cron `*/5 * * * *`. Theme extension unchanged: `fusetron-draft-holds-test-29`. No D1 migration.
+Deployed: Worker `3c12c5bb-0fee-49ae-9acb-5180fc67329d` (`fusetron-hold-test`), 2026-12-24, cron `*/5 * * * *`. Theme extension unchanged: `fusetron-draft-holds-test-29`. No D1 migration.
 
 - **Two shoppers can't both check out the last copy.** Two shoppers who clicked Checkout at the same moment on the last copy of an item both read 1 in stock before either order reserved it, so both got it. Checkouts now take turns from the stock read to the order update, and the second shopper sees "Not enough left in stock: …".
 - A checkout that waits more than 4 seconds for its turn answers "Checkout is busy. Please click Checkout again in a moment."
