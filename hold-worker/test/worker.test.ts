@@ -2143,8 +2143,11 @@ describe("ordinary cart items on a shared Draft Order", () => {
   async function openStore(onHand: Record<string, Stock>) {
     const { db, sqlite } = createSqliteD1();
     const env = makeEnv(db) as any;
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("shopper")));
-    const sessionHash = [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const hashOf = async (session: string) => {
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(session)));
+      return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+    };
+    const sessionHash = await hashOf("shopper");
     const drafts = new Map<string, { status: string; lines: DraftLine[] }>();
     const failing = { nextUpdate: false, reads: false };
     const available = (id: string) =>
@@ -2169,11 +2172,11 @@ describe("ordinary cart items on a shared Draft Order", () => {
       }
       throw new Error(`Unexpected query: ${query}`);
     });
-    const send = async (path: string, body?: unknown) => {
+    const send = async (path: string, body?: unknown, session = "shopper") => {
       const { ctx, flush } = makeCtx();
       const response = await worker.fetch(new Request(`https://worker.example/holds${path}`, {
         method: body ? "POST" : "GET",
-        headers: { "content-type": "application/json", "x-hold-session": "shopper", "idempotency-key": crypto.randomUUID() },
+        headers: { "content-type": "application/json", "x-hold-session": session, "idempotency-key": crypto.randomUUID() },
         ...(body ? { body: JSON.stringify(body) } : {}),
       }), env, ctx);
       await flush();
@@ -2186,6 +2189,14 @@ describe("ordinary cart items on a shared Draft Order", () => {
       failing,
       available,
       updates: () => calls.filter((call) => call.query?.includes("draftOrderUpdate")).length,
+      async otherShopper(id: string, variantId: string, draftId: string) {
+        sqlite.prepare("INSERT INTO holds (id, shop_domain, variant_id, draft_order_id, draft_order_name, invoice_url, session_hash, idempotency_key, status, created_at, expires_at) VALUES (?, ?, ?, ?, '#D2', 'https://example/invoice', ?, ?, 'active', ?, ?)")
+          .run(id, env.SHOPIFY_STORE_DOMAIN, variantId, draftId, await hashOf("other shopper"), id, new Date().toISOString(), inMinutes(8));
+        drafts.set(draftId, { status: "OPEN", lines: [{ variantId, quantity: 1 }] });
+        return {
+          checkout: (...cartItems: Array<{ variantId: string; quantity: number }>) => send(`/${id}/checkout`, { cartItems }, "other shopper"),
+        };
+      },
       hold(id: string, variantId: string, draftId: string, { expiresAt = inMinutes(8), checkoutStartedAt = null as string | null } = {}) {
         sqlite.prepare("INSERT INTO holds (id, shop_domain, variant_id, draft_order_id, draft_order_name, invoice_url, session_hash, idempotency_key, status, created_at, expires_at, checkout_started_at) VALUES (?, ?, ?, ?, '#D1', 'https://example/invoice', ?, ?, 'active', ?, ?, ?)")
           .run(id, env.SHOPIFY_STORE_DOMAIN, variantId, draftId, sessionHash, id, new Date().toISOString(), expiresAt, checkoutStartedAt);
@@ -2219,6 +2230,23 @@ describe("ordinary cart items on a shared Draft Order", () => {
     assert.equal(store.updates(), 0);
     assert.equal(store.available(LP), 0);
     assert.equal(store.sqlite.prepare("SELECT status FROM holds WHERE id = ?").get(HOLD_1)?.status, "active");
+    store.sqlite.close();
+  });
+
+  it("two shoppers who click Checkout at once on the last copy can't both get it", async () => {
+    const store = await openStore({ [LP]: { title: "Rare LP", available: 1 } });
+    const mine = store.hold(HOLD_1, RECORD, "gid://shopify/DraftOrder/1");
+    const theirs = await store.otherShopper(HOLD_2, SECOND_RECORD, "gid://shopify/DraftOrder/2");
+    // Shopify takes time to answer, so both stock reads can land before either write.
+    const shopify = globalThis.fetch;
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return shopify(...args);
+    }) as typeof fetch;
+    const results = await Promise.all([mine.checkout({ variantId: LP, quantity: 1 }), theirs.checkout({ variantId: LP, quantity: 1 })]);
+    assert.deepEqual(results.map((result) => result.status).sort(), [200, 409]);
+    assert.match(results.find((result) => result.status === 409)!.body.error!, /Rare LP/);
+    assert.equal(store.available(LP), 0);
     store.sqlite.close();
   });
 
